@@ -50,6 +50,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             self.req_id_to_batch_group_idx: Dict[str, int] = {}
             self.mediators: Dict[str, Any] = {}  # req_id -> Mediator
             self.trace_contexts: Dict[str, dict] = {}  # trace_id -> context
+            self._deferred_exception: Optional[Exception] = None
 
         def process_new_reqs(
             self, new_reqs: List["NewRequestData"], model: VLLM
@@ -363,7 +364,12 @@ class NNsightGPUModelRunner(GPUModelRunner):
     ):
 
         Globals.enter()
-        with self.nnsight_model._interleaver:
+
+        return_value = None
+        interleaver = self.nnsight_model._interleaver
+        interleaver._defer_exceptions = True
+
+        with interleaver:
 
             return_value = super().execute_model(scheduler_output, intermediate_tensors)
 
@@ -381,6 +387,23 @@ class NNsightGPUModelRunner(GPUModelRunner):
                     **{**state._asdict(), "logits": logits}
                 )
 
+        interleaver._defer_exceptions = False
+
+        # Store deferred exception so collect_nnsight() can send it to client.
+        if interleaver._deferred_exception is not None:
+            self.nnsight_request_helper._deferred_exception = interleaver._deferred_exception
+            interleaver._deferred_exception = None
+
+        # Safety net: if __enter__ failed or forward was interrupted before
+        # return_value could be assigned, build a minimal valid output.
+        if return_value is None:
+            from vllm.v1.outputs import ModelRunnerOutput
+            req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+            return_value = ModelRunnerOutput(
+                req_ids=req_ids,
+                req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
+            )
+
         Globals.exit()
 
         return return_value
@@ -389,13 +412,19 @@ class NNsightGPUModelRunner(GPUModelRunner):
 
         Globals.enter()
 
-        with self.nnsight_model._interleaver:
+        sampler_output = None
+        interleaver = self.nnsight_model._interleaver
+        interleaver._defer_exceptions = True
+
+        with interleaver:
 
             sampler_output = super()._sample(*args, **kwargs)
 
             sampler_output.sampled_token_ids = self.model.samples(
                 sampler_output.sampled_token_ids, hook=True
             )
+
+        interleaver._defer_exceptions = False
 
         Globals.exit()
 
@@ -435,5 +464,16 @@ class NNsightGPUModelRunner(GPUModelRunner):
         )
         saves, removals = helper.collect_saves(matched, finished_keys)
         helper.cleanup_finished(finished_keys, removals)
+
+        # Include deferred exception (user error or EarlyStopException) so
+        # the client can raise it at the trace boundary.  The wrapped
+        # exception can't be pickled (dynamic class), so send type + message.
+        if helper._deferred_exception is not None:
+            exc = helper._deferred_exception
+            saves["__nnsight_exception__"] = {
+                "type": type(exc).__bases__[0].__name__ if hasattr(type(exc), "__bases__") else type(exc).__name__,
+                "message": str(exc),
+            }
+            helper._deferred_exception = None
 
         return pickle.dumps(saves)

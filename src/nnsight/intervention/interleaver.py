@@ -105,6 +105,8 @@ class Interleaver:
 
         self._interleaving = False
         self.hook_handles = []
+        self._defer_exceptions = False
+        self._deferred_exception = None
 
     def initialize(
         self,
@@ -408,6 +410,18 @@ class Interleaver:
         # Ignore EarlyStopException errors.
         if exc_type is not None and issubclass(exc_type, EarlyStopException):
             return True
+
+        # In defer mode (vLLM), don't raise here — the exception is stored
+        # in _deferred_exception and will be raised on the client side.
+        # Raising from __exit__ would kill the vLLM engine process.
+        if self._defer_exceptions:
+            return
+
+        # Non-deferred path (HF): raise immediately at the trace boundary.
+        deferred = self._deferred_exception
+        self._deferred_exception = None
+        if deferred is not None:
+            raise deferred
 
     def check_dangling_mediators(self):
 
@@ -889,6 +903,14 @@ class Mediator:
 
             # because of the defered execution of NNsight, we need to rebuild where the execption was in the original user code instead of this execption.
             exception = wrap_exception(exception, self.info)
+
+            # In vLLM mode, defer the exception instead of re-raising inside
+            # the forward pass.  Setting _interleaving = False makes all
+            # subsequent hooks no-op so the forward pass can complete.
+            if self.interleaver._defer_exceptions:
+                self.interleaver._deferred_exception = exception
+                self.interleaver._interleaving = False
+                return False
 
             raise exception
 

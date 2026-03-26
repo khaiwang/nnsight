@@ -407,11 +407,16 @@ class VLLM(RemoteableMixin):
         outputs = self.vllm_entrypoint.generate(prompts, sampling_params=params, lora_request=lora_requests)
 
         saves = {}
+        deferred_exception = None
 
         # Some of the output objects will have a saves attribute, which contains the saved variables
         for output in outputs:
             if hasattr(output, "saves"):
                 saves.update(output.saves)
+
+        # Extract deferred exception from worker (user error or EarlyStopException)
+        if "__nnsight_exception__" in saves:
+            deferred_exception = saves.pop("__nnsight_exception__")
 
         # Save the variables in our local environment
         for value in saves.values():
@@ -420,6 +425,18 @@ class VLLM(RemoteableMixin):
 
         # Push the variables to the interleaver frame
         push_variables(self._interleaver.mediators[0].info.frame, saves)
+
+        # Raise deferred exception at the trace boundary (after saves are
+        # pushed so any values saved before the error are still accessible).
+        # EarlyStopException is intentional control flow — don't raise it.
+        if deferred_exception is not None:
+            exc_type_name = deferred_exception.get("type", "Exception")
+            exc_message = deferred_exception.get("message", "")
+            if exc_type_name != "EarlyStopException":
+                exc_type = getattr(__builtins__ if isinstance(__builtins__, dict) else type(__builtins__), exc_type_name, RuntimeError)
+                if not isinstance(exc_type, type) or not issubclass(exc_type, BaseException):
+                    exc_type = RuntimeError
+                raise exc_type(f"[vLLM worker] {exc_message}")
 
     def trace(self, *inputs, **kwargs):
         if self._async_engine and kwargs.get('backend') is None and not kwargs.get('remote'):
