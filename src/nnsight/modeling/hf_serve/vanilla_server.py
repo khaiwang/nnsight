@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from queue import Queue, Empty
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
@@ -135,6 +136,7 @@ class VanillaBatchServer:
         token_budget: int = 512,
         max_batch_size: int = 64,
         mediator_timeout: float = 30.0,
+        step_context: Optional[AbstractContextManager] = None,
     ):
         self.model = model
         self.request_helper = NNsightRequestHelper()
@@ -145,6 +147,13 @@ class VanillaBatchServer:
         # blocking I/O) would otherwise wedge the entire batch. The
         # interleaver aborts the offending mediator and continues.
         self.mediator_timeout = mediator_timeout
+        # External context manager entered around each generation-loop
+        # iteration that may execute user intervention code (mediator
+        # worker startup in _schedule, the forward pass and mediator
+        # finalization in _step). Intended for per-process sandboxes
+        # (e.g. import/builtin whitelisting). The same object is
+        # re-entered on every iteration, so it MUST be re-entrant.
+        self.step_context = step_context
 
         self._request_queue: Queue[VanillaRequest] = Queue()
         self._pending: List[VanillaRequest] = []
@@ -283,10 +292,15 @@ class VanillaBatchServer:
                 except Empty:
                     continue
 
+            ctx = self.step_context if self.step_context is not None else nullcontext()
             try:
-                scheduled = self._schedule()
-                if scheduled:
-                    self._step(scheduled)
+                # Wrap covers both user-code entry points per iteration:
+                # mediator.start() inside _schedule (via _activate_request)
+                # and the forward pass + finalize_mediators inside _step.
+                with ctx:
+                    scheduled = self._schedule()
+                    if scheduled:
+                        self._step(scheduled)
             except Exception as e:
                 for req_id in list(self._active.keys()):
                     self._finish_request(req_id, {"__error__": str(e)})

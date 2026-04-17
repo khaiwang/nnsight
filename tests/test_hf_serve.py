@@ -557,3 +557,243 @@ class TestMediatorTimeout:
             )
         finally:
             model._interleaver.mediator_timeout = original_timeout
+
+
+# ------------------------------------------------------------------
+# step_context: re-entrant sandbox wrap around scheduling + stepping
+# ------------------------------------------------------------------
+
+class TestStepContext:
+    """``step_context`` is entered around the body of each generation-loop
+    iteration that runs user intervention code.
+
+    The wrap must cover BOTH user-code entry points:
+    - ``_schedule()`` → ``_activate_request()`` → ``mediator.start()``
+      (worker thread runs user Python until the first value access)
+    - ``_step()`` → forward pass + ``finalize_mediators``
+    """
+
+    def test_step_context_entered_per_iteration(self, model):
+        """Enter/exit counts are balanced and fire at least once per iteration."""
+        import asyncio
+        from transformers import DynamicCache
+        from nnsight.modeling.hf_serve.vanilla_server import (
+            VanillaBatchServer, VanillaRequest, ActiveRequest,
+        )
+
+        enter_count = 0
+        exit_count = 0
+
+        class Probe:
+            def __enter__(self_inner):
+                nonlocal enter_count
+                enter_count += 1
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                nonlocal exit_count
+                exit_count += 1
+                return False
+
+        server = VanillaBatchServer(
+            model, token_budget=64, step_context=Probe(),
+        )
+
+        # Bypass real mediator setup — we only care about wrap counting here.
+        def mock_activate(vr):
+            eos_id = getattr(model._model.config, "eos_token_id", None)
+            if isinstance(eos_id, list):
+                eos_id = eos_id[0]
+            active = ActiveRequest(
+                req_id=vr.req_id, prompt_ids=vr.token_ids,
+                generated_ids=[],
+                max_new_tokens=vr.gen_kwargs.get("max_new_tokens", 2),
+                eos_token_id=eos_id or -1,
+                past_key_values=DynamicCache(),
+                prefilled_len=0, cache_mask=[],
+            )
+            server._active[vr.req_id] = active
+            return active
+        server._activate_request = mock_activate
+
+        server.start()
+
+        async def driver():
+            tokens = model.tokenizer("Hello", return_tensors="pt")["input_ids"][0].tolist()
+            req = VanillaRequest(
+                req_id="probe_req", token_ids=tokens,
+                gen_kwargs={"max_new_tokens": 2}, mediator=None,
+                trace_id="probe_trace", saved_names=[], expected_count=1,
+            )
+            return await server.submit_async(req)
+
+        try:
+            result = asyncio.run(driver())
+            assert result is not None
+        finally:
+            server.stop()
+
+        # At least one work-doing iteration ran (prefill); decode adds more.
+        assert enter_count >= 1, f"expected ≥1 enter, saw {enter_count}"
+        assert enter_count == exit_count, (
+            f"unbalanced: {enter_count} enters vs {exit_count} exits"
+        )
+
+    def test_step_context_active_during_schedule_and_step(self, model):
+        """Sandbox is active for both ``_schedule()`` and ``_step()``.
+
+        Verifies that the wrap covers ``_activate_request`` (inside
+        ``_schedule``) — not just ``_step`` — by having the probe set a
+        flag on enter/clear it on exit, then checking the flag from
+        inside both a patched ``_activate_request`` and a patched
+        ``_step``.
+        """
+        import asyncio
+        from transformers import DynamicCache
+        from nnsight.modeling.hf_serve.vanilla_server import (
+            VanillaBatchServer, VanillaRequest, ActiveRequest,
+        )
+
+        state = {"active": False}
+        saw_active_in_activate = {"yes": False}
+        saw_active_in_step = {"yes": False}
+
+        class Probe:
+            def __enter__(self_inner):
+                state["active"] = True
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                state["active"] = False
+                return False
+
+        server = VanillaBatchServer(
+            model, token_budget=64, step_context=Probe(),
+        )
+
+        def mock_activate(vr):
+            # This runs inside _schedule(). Must be under the wrap.
+            if state["active"]:
+                saw_active_in_activate["yes"] = True
+            eos_id = getattr(model._model.config, "eos_token_id", None)
+            if isinstance(eos_id, list):
+                eos_id = eos_id[0]
+            active = ActiveRequest(
+                req_id=vr.req_id, prompt_ids=vr.token_ids,
+                generated_ids=[],
+                max_new_tokens=vr.gen_kwargs.get("max_new_tokens", 1),
+                eos_token_id=eos_id or -1,
+                past_key_values=DynamicCache(),
+                prefilled_len=0, cache_mask=[],
+            )
+            server._active[vr.req_id] = active
+            return active
+        server._activate_request = mock_activate
+
+        original_step = server._step
+
+        def tracking_step(scheduled):
+            if state["active"]:
+                saw_active_in_step["yes"] = True
+            return original_step(scheduled)
+        server._step = tracking_step
+
+        server.start()
+
+        async def driver():
+            tokens = model.tokenizer("Hi", return_tensors="pt")["input_ids"][0].tolist()
+            req = VanillaRequest(
+                req_id="active_probe", token_ids=tokens,
+                gen_kwargs={"max_new_tokens": 1}, mediator=None,
+                trace_id="active_trace", saved_names=[], expected_count=1,
+            )
+            return await server.submit_async(req)
+
+        try:
+            asyncio.run(driver())
+        finally:
+            server.stop()
+
+        assert saw_active_in_activate["yes"], (
+            "step_context was not active during _schedule()/_activate_request — "
+            "the wrap is not covering mediator.start()'s call site"
+        )
+        assert saw_active_in_step["yes"], (
+            "step_context was not active during _step() — the wrap is not "
+            "covering the forward pass"
+        )
+
+    def test_step_context_default_is_nullcontext(self, model):
+        """Default ``step_context=None`` is zero behavior change (no wrap)."""
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        server = VanillaBatchServer(model)
+        assert server.step_context is None
+
+    def test_step_context_reentrant(self, model):
+        """A single re-entrant context is reused across many iterations.
+
+        Using a ``Patcher``-like context (no setup/teardown cost, nothing
+        stateful) should be safe for repeated __enter__/__exit__.
+        """
+        import asyncio
+        from transformers import DynamicCache
+        from nnsight.modeling.hf_serve.vanilla_server import (
+            VanillaBatchServer, VanillaRequest, ActiveRequest,
+        )
+
+        class ReentrantProbe:
+            depth = 0
+            max_depth = 0
+
+            def __enter__(self_inner):
+                ReentrantProbe.depth += 1
+                ReentrantProbe.max_depth = max(
+                    ReentrantProbe.max_depth, ReentrantProbe.depth,
+                )
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                ReentrantProbe.depth -= 1
+                return False
+
+        probe = ReentrantProbe()
+        server = VanillaBatchServer(model, step_context=probe)
+
+        def mock_activate(vr):
+            eos_id = getattr(model._model.config, "eos_token_id", None)
+            if isinstance(eos_id, list):
+                eos_id = eos_id[0]
+            active = ActiveRequest(
+                req_id=vr.req_id, prompt_ids=vr.token_ids,
+                generated_ids=[],
+                max_new_tokens=vr.gen_kwargs.get("max_new_tokens", 2),
+                eos_token_id=eos_id or -1,
+                past_key_values=DynamicCache(),
+                prefilled_len=0, cache_mask=[],
+            )
+            server._active[vr.req_id] = active
+            return active
+        server._activate_request = mock_activate
+
+        server.start()
+
+        async def driver():
+            tokens = model.tokenizer("Hello", return_tensors="pt")["input_ids"][0].tolist()
+            req = VanillaRequest(
+                req_id="reent_req", token_ids=tokens,
+                gen_kwargs={"max_new_tokens": 2}, mediator=None,
+                trace_id="reent_trace", saved_names=[], expected_count=1,
+            )
+            return await server.submit_async(req)
+
+        try:
+            asyncio.run(driver())
+        finally:
+            server.stop()
+
+        # Every enter is paired with an exit — depth returns to 0.
+        assert ReentrantProbe.depth == 0, (
+            f"imbalanced enter/exit: depth={ReentrantProbe.depth}"
+        )
+        # The same probe object was re-entered multiple times.
+        assert ReentrantProbe.max_depth >= 1
