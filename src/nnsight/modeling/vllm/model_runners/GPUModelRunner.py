@@ -538,6 +538,20 @@ class NNsightGPUModelRunner(GPUModelRunner):
         hidden_size = self.model_config.hf_config.hidden_size
         device = next(self.model.parameters()).device
 
+        # Inner vLLM helpers (e.g. vocab_parallel_embedding's
+        # get_masked_input_and_mask) are decorated with
+        # ``@torch.compile``.  Under our outer FakeTensorMode, those
+        # wrappers still invoke dynamo/inductor, which creates its OWN
+        # FakeTensorMode and fails a ``fake_mode is m`` assertion in
+        # torch._guards.detect_fake_mode.  ``torch._dynamo.disable`` on
+        # the outer call does NOT propagate to ``@torch.compile``
+        # wrappers -- those always trigger compilation on call.  Flip
+        # the dynamo global-disable flag instead; each ``@torch.compile``
+        # wrapper checks it and falls back to eager.
+        import torch._dynamo as _dynamo
+        prev_disable = _dynamo.config.disable
+        _dynamo.config.disable = True
+
         try:
             with FakeTensorMode(allow_non_fake_inputs=True):
                 input_ids = torch.zeros(1, dtype=torch.long, device=device)
@@ -564,6 +578,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             import traceback
             traceback.print_exc()
         finally:
+            _dynamo.config.disable = prev_disable
             for h in hooks:
                 h.remove()
 
