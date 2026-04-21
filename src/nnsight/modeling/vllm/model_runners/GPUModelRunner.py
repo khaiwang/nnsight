@@ -484,7 +484,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         LazyRemoteTensors on .output access.
         """
         from ..pp import is_pp_missing
-        from ...intervention.envoy import Envoy
+        from ....intervention.envoy import Envoy
 
         meta_modules = dict(meta_model.named_modules())
 
