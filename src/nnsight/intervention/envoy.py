@@ -369,12 +369,20 @@ class Envoy(Batchable):
         # Wire up the pull function: cross-rank pull via the listener.
         # Capture num_tokens from mediator.batch_group so the consumer
         # can pre-compute the recv buffer size (no shape on the wire).
+        # Also capture req_id (Bug B fix): the producer writes its
+        # narrowed slice under composite key ``(provider, req_id)``,
+        # so the pull must send req_id so the producer can look up the
+        # correct request's value rather than whichever mediator last
+        # overwrote the provider slot.
         if hasattr(self._interleaver, 'pp_listener') and self._interleaver.pp_listener is not None:
             listener = self._interleaver.pp_listener
             num_tokens = mediator.batch_group[1] if mediator.batch_group else 0
+            req_id = getattr(mediator, 'pp_req_id', None)
 
-            def _pull(src_rank, prov_str, _nt=num_tokens):
-                return listener.pull_from_remote(src_rank, prov_str, _nt)
+            def _pull(src_rank, prov_str, _nt=num_tokens, _rid=req_id):
+                return listener.pull_from_remote(
+                    src_rank, prov_str, _nt, req_id=_rid,
+                )
 
             lazy._pull_fn = _pull
 

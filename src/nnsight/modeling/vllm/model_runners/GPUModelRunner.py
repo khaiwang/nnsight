@@ -176,6 +176,15 @@ class NNsightGPUModelRunner(GPUModelRunner):
                 mediator._trace_saves = ctx["saves"]
                 _saves_var.set(ctx["saves"])
 
+                # Bug B fix: tag the mediator with its stable cross-rank
+                # identifier BEFORE ``mediator.start(...)`` — the worker
+                # thread spawned by start() may immediately run user code
+                # that hits ``envoy._pp_lazy_access`` and captures this
+                # attribute into the pull closure.  Setting it after
+                # start() races: the closure may capture ``None`` and
+                # then cross-rank pulls fail to find their composite key.
+                mediator.pp_req_id = new_req.req_id
+
                 model._interleaver.mediators.append(mediator)
                 mediator.start(model._interleaver)
 
@@ -842,10 +851,11 @@ class NNsightGPUModelRunner(GPUModelRunner):
         saves, removals = helper.collect_saves(matched, finished_keys)
         helper.cleanup_finished(finished_keys, removals)
 
-        # Clear request-scoped buffer entries on completion.
+        # Drop this request's composite-key entries ONLY.  A blanket
+        # clear would also wipe concurrent in-flight requests' slices
+        # and break their cross-rank pulls (Bug B companion fix).
         if getattr(self, 'pp_enabled', False) and finished_keys:
-            with self.pp_buffer_condition:
-                self.pp_hook_buffer.clear()
+            self.pp_listener.clear_buffer(req_ids=finished_keys)
 
         # Collect deferred exceptions from mediators, keyed by request ID.
         # Each invoke has its own mediator and its own exception.

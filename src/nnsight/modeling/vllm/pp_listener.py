@@ -24,6 +24,12 @@ TAG_REQUEST = 0
 TAG_RESPONSE = 1
 _META_SLOTS = 32  # legacy metadata buffer size
 
+# Separator between req_id and provider in the wire-encoded key.
+# Format: ``"{req_id}|{provider}"`` (null-terminated).  req_id may be
+# empty for requests that predate the composite-key discipline — the
+# listener then falls back to the string-only provider key (legacy).
+_KEY_SEP = "|"
+
 
 class PPListener:
     """Cross-rank tensor pull service.
@@ -61,21 +67,65 @@ class PPListener:
         self._thread: Optional[threading.Thread] = None
 
     # ------------------------------------------------------------------
+    # Buffer management
+    # ------------------------------------------------------------------
+
+    def clear_buffer(self, req_ids=None):
+        """Drop buffer entries and wake pending lookups.
+
+        Args:
+            req_ids: Optional iterable of request ids.  When supplied,
+                only keys whose 2-tuple tail equals one of these ids
+                are removed — in-flight requests' entries stay intact.
+                When ``None``, falls back to the legacy blanket clear
+                (all keys removed).
+
+        Scoped clear is the Bug B companion fix: with composite keys
+        ``(provider, req_id)``, a blanket clear at ANY request's
+        completion would also wipe concurrent in-flight requests'
+        slices and send their still-pending cross-rank pulls into a
+        30 s timeout.
+
+        We notify_all so waiters whose key was removed stop spinning
+        immediately; waiters on untouched keys see their key still
+        present after the wake and continue normally.
+        """
+        with self._condition:
+            if req_ids is None:
+                self._buffer.clear()
+            else:
+                id_set = set(req_ids)
+                to_remove = [
+                    k for k in self._buffer
+                    if isinstance(k, tuple) and len(k) == 2 and k[1] in id_set
+                ]
+                for k in to_remove:
+                    del self._buffer[k]
+            self._condition.notify_all()
+
+    # ------------------------------------------------------------------
     # Local buffer lookup (blocks until value available)
     # ------------------------------------------------------------------
 
     def local_lookup(
         self,
-        provider_string: str,
+        key,
         timeout: Optional[float] = 60.0,
     ) -> torch.Tensor:
+        """Block until ``key`` is in the buffer, then return its value.
+
+        ``key`` is whatever the producer wrote under — for Bug B the
+        producer writes ``(provider, req_id)`` composite tuples, so
+        ``key`` here is a 2-tuple.  String keys are still supported for
+        legacy callers and unit tests.
+        """
         with self._condition:
-            while provider_string not in self._buffer:
+            while key not in self._buffer:
                 if not self._condition.wait(timeout=timeout):
                     raise TimeoutError(
-                        f"PPListener: timed out waiting for {provider_string!r}"
+                        f"PPListener: timed out waiting for {key!r}"
                     )
-            return self._buffer[provider_string]
+            return self._buffer[key]
 
     # ------------------------------------------------------------------
     # Producer: background listener thread
@@ -107,13 +157,23 @@ class PPListener:
                 key_len = int(header[1].item())
                 num_tokens = int(header[2].item())
 
-                # 2. Recv the key string
+                # 2. Recv the key string.  Wire encoding is
+                #    ``"{req_id}|{provider}"`` for Bug B composite keys.
+                #    A missing separator (legacy callers / tests) is
+                #    treated as a plain provider string with req_id=None.
                 key_buf = torch.zeros(key_len, dtype=torch.uint8)
                 dist.recv(key_buf, group=group, group_src=requesting_rank, tag=TAG_REQUEST)
-                provider_string = key_buf.numpy().tobytes().decode("utf-8")
+                encoded = key_buf.numpy().tobytes().decode("utf-8")
+
+                if _KEY_SEP in encoded:
+                    req_id_str, provider_string = encoded.split(_KEY_SEP, 1)
+                    lookup_key = (provider_string, req_id_str or None)
+                else:
+                    provider_string = encoded
+                    lookup_key = encoded
 
                 # 3. Look up value in buffer (blocks until available)
-                value = self.local_lookup(provider_string)
+                value = self.local_lookup(lookup_key)
 
                 # Normalize to list of tensors (handles both tensor and tuple)
                 tensors = list(value) if isinstance(value, (tuple, list)) else [value]
@@ -149,16 +209,23 @@ class PPListener:
         source_rank: int,
         provider_string: str,
         num_tokens: int = 0,
+        req_id: Optional[str] = None,
     ):
         """Pull tensor(s) from a remote rank.
 
         Args:
             source_rank: PP rank that owns the module.
-            provider_string: Key in the remote buffer.
+            provider_string: Module-level provider (``"…output.iN"``).
             num_tokens: Number of tokens for this request (from scheduler,
                 same on all PP ranks).  When > 0 and metadata is available,
                 the recv buffer is pre-computed — no shape on the wire.
                 When 0, falls back to legacy protocol with metadata.
+            req_id: Bug B fix — vLLM request id.  When non-None, the wire
+                key encodes ``"{req_id}|{provider}"`` and the producer
+                looks up the composite ``(provider, req_id)`` tuple so
+                concurrent mediators can't deliver each other's slices.
+                ``None`` falls back to the legacy string-only key (used
+                by unit tests and any non-vLLM caller).
         """
         if self._pull_group is None:
             raise RuntimeError("No pull_group configured for cross-rank pull")
@@ -176,8 +243,15 @@ class PPListener:
         )
         header_num_tokens = num_tokens if use_precomputed else 0
 
+        # Wire-encode the key with req_id if available (Bug B composite
+        # key); producer parses on receipt.
+        if req_id is not None:
+            wire_key = f"{req_id}{_KEY_SEP}{provider_string}"
+        else:
+            wire_key = provider_string
+
         # 1. Send request on TAG_REQUEST: [my_rank, key_len, num_tokens]
-        key_bytes = provider_string.encode("utf-8")
+        key_bytes = wire_key.encode("utf-8")
         header = torch.tensor(
             [self._local_rank, len(key_bytes), header_num_tokens],
             dtype=torch.int64,

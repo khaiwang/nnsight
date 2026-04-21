@@ -868,9 +868,20 @@ class Mediator:
             # pull exactly what they need without re-narrowing.
             if getattr(self.interleaver, 'pp_enabled', False):
                 cond = self.interleaver.pp_buffer_condition
+                # Bug B fix: key the PP hook buffer by ``(provider, req_id)``
+                # rather than just ``provider``.  Under concurrent load,
+                # multiple mediators batched into the same forward pass
+                # each ``narrow()`` their own slice — if they all land at
+                # the same key, last-writer-wins and cross-rank pulls
+                # deliver another request's slice.  req_id is stable on
+                # every PP rank (same vLLM req_id everywhere), so the
+                # corresponding pull closure in ``envoy._pp_lazy_access``
+                # can reconstruct the same composite key.
+                req_id = getattr(self, 'pp_req_id', None)
+                key = (provider, req_id)
                 with cond:
                     with torch.inference_mode():
-                        self.interleaver.pp_hook_buffer[provider] = (
+                        self.interleaver.pp_hook_buffer[key] = (
                             value.clone() if isinstance(value, torch.Tensor) else value
                         )
                     cond.notify_all()
