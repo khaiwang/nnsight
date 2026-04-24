@@ -432,6 +432,8 @@ class VLLM(RemoteableMixin):
                 saves.update(output.saves)
 
         # Extract deferred exceptions from worker, keyed by request ID.
+        # ``collect_nnsight`` emits {req_id: DeferredError} dicts — see
+        # ``intervention.errors.capture_deferred``.
         deferred_exceptions = saves.pop("__nnsight_exceptions__", None)
 
         # Save the variables in our local environment
@@ -444,22 +446,27 @@ class VLLM(RemoteableMixin):
 
         # Raise deferred exceptions at the trace boundary (after saves are
         # pushed so any values saved before the error are still accessible).
-        # EarlyStopException is intentional control flow — filter it out.
         if deferred_exceptions is not None:
-            real_errors = {
-                req_id: exc_info for req_id, exc_info in deferred_exceptions.items()
-                if exc_info.get("type") != "EarlyStopException"
-            }
-            if real_errors:
-                # Raise the first real error with its original type.
-                first_id, first_exc = next(iter(real_errors.items()))
-                exc_type_name = first_exc.get("type", "Exception")
-                exc_message = first_exc.get("message", "")
-                builtins_ref = __builtins__ if isinstance(__builtins__, dict) else vars(__builtins__)
-                exc_type = builtins_ref.get(exc_type_name, RuntimeError) if isinstance(builtins_ref, dict) else getattr(builtins_ref, exc_type_name, RuntimeError)
-                if not isinstance(exc_type, type) or not issubclass(exc_type, BaseException):
-                    exc_type = RuntimeError
-                raise exc_type(f"[vLLM worker] {exc_message}")
+            from ...intervention.errors import surface_server_errors
+
+            errors_list = []
+            for req_id, entry in deferred_exceptions.items():
+                if not isinstance(entry, dict):
+                    continue
+                # Defensive upgrade for legacy {type, message} entries that
+                # might be produced by older workers in mixed-version
+                # deployments. New workers emit the DeferredError shape.
+                if "type_name" not in entry and "type" in entry:
+                    entry = {
+                        "type_name": entry.get("type", "Exception"),
+                        "message": entry.get("message", ""),
+                        "traceback": entry.get("traceback", ""),
+                        "is_control_flow": entry.get("type") == "EarlyStopException",
+                    }
+                entry.setdefault("req_id", req_id)
+                errors_list.append(entry)
+
+            surface_server_errors(errors_list, context="[vLLM worker]")
 
     def trace(self, *inputs, **kwargs):
         serve = kwargs.pop("serve", None)

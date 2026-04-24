@@ -73,6 +73,32 @@ class EarlyStopException(Exception):
     Exception raised to stop the execution of the model.
     """
 
+
+def _store_deferred_exception(mediator: Any, exception: Exception) -> None:
+    """Capture a deferred exception + metadata on the mediator.
+
+    Populates ``_deferred_exception`` alongside three serialization-friendly
+    fields read by ``intervention.errors.capture_deferred``:
+
+    - ``_deferred_type_name``: original exception class name, captured BEFORE
+      any ``wrap_exception`` call that would replace the class with a dynamic
+      ``NNsightException`` subclass.
+    - ``_deferred_traceback``: formatted traceback string of the original
+      exception, for debugging across the server boundary where the user
+      cannot see the server-side frames.
+    - ``_deferred_is_control_flow``: True for ``EarlyStopException`` (raised
+      by ``tracer.stop()``) so downstream surfacing can filter it out
+      without string-name compares.
+    """
+    import traceback as _tb
+
+    mediator._deferred_type_name = type(exception).__name__
+    mediator._deferred_traceback = "".join(
+        _tb.format_exception(type(exception), exception, exception.__traceback__)
+    )
+    mediator._deferred_is_control_flow = isinstance(exception, EarlyStopException)
+    mediator._deferred_exception = exception
+
     pass
 
 
@@ -438,7 +464,7 @@ class Interleaver:
                 except MediatorTimeout as e:
                     # Worker hung before emitting its first event. Abandon
                     # it and continue starting the rest of the batch.
-                    mediator._deferred_exception = TimeoutError(str(e))
+                    _store_deferred_exception(mediator, TimeoutError(str(e)))
                     mediator.worker = None
                     warnings.warn(
                         f"Mediator {mediator.name} timed out during start; "
@@ -608,7 +634,7 @@ class Interleaver:
                 # dead so other mediators in this batch can continue.
                 # The deferred exception is surfaced to the client via
                 # the usual save-collection path.
-                mediator._deferred_exception = TimeoutError(str(e))
+                _store_deferred_exception(mediator, TimeoutError(str(e)))
                 mediator.worker = None  # marks alive=False
                 warnings.warn(
                     f"Mediator {mediator.name} timed out; abandoning worker "
@@ -758,6 +784,11 @@ class Mediator:
 
         self.original_globals = {}
         self._deferred_exception = None
+        # Metadata captured at deferral time for server-side serialization.
+        # See ``_store_deferred_exception`` and ``handle_exception_event``.
+        self._deferred_type_name: Optional[str] = None
+        self._deferred_traceback: Optional[str] = None
+        self._deferred_is_control_flow: bool = False
 
         # Per-trace saves set for concurrent-trace isolation (set by
         # server paths via `NNsightRequestHelper._register_mediator`).
@@ -1026,6 +1057,25 @@ class Mediator:
 
         # Cancelation is okay
         if not isinstance(exception, Cancelation):
+
+            # Capture the ORIGINAL traceback + type BEFORE ``wrap_exception``
+            # replaces the class with a dynamic ``NNsightException``. The
+            # wrapped exception becomes ``_deferred_exception`` (used by
+            # ``__exit__`` for local traces); the raw metadata becomes
+            # ``_deferred_type_name`` / ``_deferred_traceback`` /
+            # ``_deferred_is_control_flow`` (used by server paths to
+            # serialize the error across the wire — see
+            # ``intervention.errors.capture_deferred``).
+            import traceback as _tb
+            self._deferred_type_name = type(exception).__name__
+            self._deferred_traceback = "".join(
+                _tb.format_exception(
+                    type(exception), exception, exception.__traceback__
+                )
+            )
+            self._deferred_is_control_flow = isinstance(
+                exception, EarlyStopException
+            )
 
             # because of the defered execution of NNsight, we need to rebuild where the execption was in the original user code instead of this execption.
             exception = wrap_exception(exception, self.info)
@@ -1296,4 +1346,9 @@ class Mediator:
         self.args = list()
         self.original_globals = {}
         self._deferred_exception = None
+        # Metadata captured at deferral time for server-side serialization.
+        # See ``_store_deferred_exception`` and ``handle_exception_event``.
+        self._deferred_type_name: Optional[str] = None
+        self._deferred_traceback: Optional[str] = None
+        self._deferred_is_control_flow: bool = False
         self.cross_invoker = None

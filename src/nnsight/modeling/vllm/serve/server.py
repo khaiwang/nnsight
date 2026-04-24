@@ -168,6 +168,13 @@ async def generate(request: Request):
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
+    # Typed envelope: ``errors`` are carried as a sibling list so the
+    # client can re-raise at the trace boundary without rifling through
+    # the saves dict. ``__nnsight_exceptions__`` (populated by
+    # ``collect_nnsight``) is a single reserved key per-result holding a
+    # ``{req_id: DeferredError}`` mapping — we pop it out here before
+    # merging the real saves.
+    errors = []
     for result in results:
         if isinstance(result, Exception):
             logger.exception("Generation failed", exc_info=result)
@@ -175,20 +182,35 @@ async def generate(request: Request):
                 status_code=500, detail=f"Generation failed: {result}"
             )
         saves, gen_output = result
+        nnsight_exceptions = saves.pop("__nnsight_exceptions__", None) if saves else None
+        if nnsight_exceptions:
+            # ``nnsight_exceptions`` is {req_id: DeferredError}. Flatten to a list.
+            for req_id, entry in nnsight_exceptions.items():
+                if not isinstance(entry, dict):
+                    # Defensive: legacy {type, message} shape → upgrade.
+                    entry = {
+                        "type_name": entry.get("type", "Exception") if isinstance(entry, dict) else "Exception",
+                        "message": entry.get("message", "") if isinstance(entry, dict) else str(entry),
+                        "traceback": "",
+                        "is_control_flow": False,
+                    }
+                entry.setdefault("req_id", req_id)
+                errors.append(entry)
         all_saves.update(saves)
         generation_outputs.append(gen_output)
 
     # Serialize response using torch.save (handles tensors correctly).
-    response_data = {"saves": all_saves, "outputs": generation_outputs}
+    response_data = {"saves": all_saves, "errors": errors, "outputs": generation_outputs}
     buf = io.BytesIO()
     torch.save(response_data, buf)
     resp_bytes = buf.getvalue()
 
     logger.info(
-        "Completed request: %d invokes, %d saves (%s), %d bytes response",
+        "Completed request: %d invokes, %d saves (%s), %d errors, %d bytes response",
         len(generation_outputs),
         len(all_saves),
         ", ".join(all_saves.keys()) if all_saves else "none",
+        len(errors),
         len(resp_bytes),
     )
     return Response(content=resp_bytes, media_type="application/octet-stream")

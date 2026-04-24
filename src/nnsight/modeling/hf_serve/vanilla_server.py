@@ -47,6 +47,7 @@ from transformers import DynamicCache
 from transformers.cache_utils import DynamicLayer
 
 from ...intervention.batching import Batcher
+from ...intervention.errors import capture_deferred
 from ...intervention.tracing.globals import Globals
 from ..common.request_helper import NNsightRequestHelper
 
@@ -319,8 +320,25 @@ class VanillaBatchServer:
                 if scheduled:
                     self._step(scheduled)
             except Exception as e:
+                # Infrastructure failure (CUDA OOM, cache mismatch, ...) —
+                # per-mediator user-code failures are deferred and handled
+                # in ``_step`` itself. Anything reaching here is shared
+                # state corruption and we have to tank the scheduled batch.
+                # Shape the error payload the same way as per-request
+                # failures so the client surfacing path handles it uniformly.
+                import traceback as _tb
+                err_entry = {
+                    "type_name": type(e).__name__,
+                    "message": str(e),
+                    "traceback": "".join(
+                        _tb.format_exception(type(e), e, e.__traceback__)
+                    ),
+                    "is_control_flow": False,
+                }
                 for req_id in list(self._active.keys()):
-                    self._finish_request(req_id, {"__error__": str(e)})
+                    entry = dict(err_entry)
+                    entry["req_id"] = req_id
+                    self._finish_request(req_id, {"__error__": entry})
 
     def _drain_queue(self):
         """Move submitted requests from queue into pending list."""
@@ -579,17 +597,26 @@ class VanillaBatchServer:
         # those requests with ``__error__``. Skips them in the sampling
         # loop below so we don't append a generated token to a request
         # the user code never finished setting up.
-        failed_req_ids: Dict[str, str] = {}
+        #
+        # ``__error__`` is a full ``DeferredError`` dict (type_name,
+        # message, traceback, is_control_flow) — see
+        # ``intervention.errors.capture_deferred``. The HTTP handler
+        # routes it into the response envelope's ``errors`` list, and
+        # the client re-raises via ``surface_server_errors``.
+        failed_req_ids: Dict[str, Dict[str, Any]] = {}
         for item in scheduled:
             req_id = item.request.req_id
             med = helper.mediators.get(req_id)
             if med is None:
                 continue
-            exc = getattr(med, "_deferred_exception", None)
-            if exc is not None:
-                failed_req_ids[req_id] = str(exc)
+            entry = capture_deferred(med, req_id=req_id)
+            if entry is not None:
+                failed_req_ids[req_id] = entry
                 # Clear so a re-used mediator doesn't re-trigger.
                 med._deferred_exception = None
+                med._deferred_type_name = None
+                med._deferred_traceback = None
+                med._deferred_is_control_flow = False
 
         # -- 7. Sample and update state --
         logits = outputs.logits[:, -1, :]  # [batch, vocab] — last position (left-padded)
@@ -616,14 +643,14 @@ class VanillaBatchServer:
                 finished_ids.add(req.req_id)
 
         # -- 7b. Finalize failed requests with __error__ --
-        for req_id, err in failed_req_ids.items():
+        for req_id, err_entry in failed_req_ids.items():
             # Clean up helper state (matches normal finalize path) so the
             # mediator doesn't linger in ``helper.mediators``.
             matched = helper.match_req_ids({req_id}, strip_suffix=False)
             finished_keys = helper.finalize_mediators(matched, {req_id}, model)
             _, removals = helper.collect_saves(matched, finished_keys)
             helper.cleanup_finished(finished_keys, removals)
-            self._finish_request(req_id, {"__error__": err})
+            self._finish_request(req_id, {"__error__": err_entry})
 
         # -- 8. Finalize finished requests --
         # Collect saves per-request (not across all finished at once) so each

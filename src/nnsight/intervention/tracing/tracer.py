@@ -500,7 +500,16 @@ class InterleavingTracer(Tracer):
                 "Tracer has no pending serve request. "
                 "Did you use blocking=False?"
             )
-        return future.result(timeout=timeout)
+        # The non-blocking serve path stores the raw future from
+        # ``LocalServeBackend._send`` which returns ``(saves, errors)``.
+        # Surface deferred server-side errors here so the contract
+        # matches the blocking path: errors raise at the caller's
+        # await boundary rather than being silently dropped.
+        saves, errors = future.result(timeout=timeout)
+        if errors:
+            from ..errors import surface_server_errors
+            surface_server_errors(errors, context="[nnsight-serve]")
+        return saves
 
     def stop(self):
         """

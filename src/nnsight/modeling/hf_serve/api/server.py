@@ -130,22 +130,44 @@ async def generate(request: Request):
     # requests, enabling cross-request batching in the scheduler.
     results = await asyncio.gather(*futures)
 
-    # --- Merge saves across invokes ---
+    # --- Merge saves + errors across invokes ---
+    # Typed envelope: saves from every successful invoke are merged;
+    # every failed invoke contributes a DeferredError dict to ``errors``.
+    # The client (``local_serve.py``) calls ``surface_server_errors`` on
+    # ``errors`` after pushing saves, so partial-success saves are
+    # preserved before the raise — matches local-trace semantics.
     all_saves = {}
+    errors = []
     for result in results:
-        if result and "__error__" not in result:
+        if not result:
+            continue
+        err = result.pop("__error__", None)
+        if err is not None:
+            # Legacy string-form payloads (defensive: the bg thread's
+            # catch-all also emits dict-form now, but a downgrade path
+            # here is cheap and keeps the envelope shape uniform).
+            if isinstance(err, str):
+                err = {
+                    "type_name": "Exception",
+                    "message": err,
+                    "traceback": "",
+                    "is_control_flow": False,
+                }
+            errors.append(err)
+        if result:
             all_saves.update(result)
 
-    response_data = {"saves": all_saves}
+    response_data = {"saves": all_saves, "errors": errors}
     buf = io.BytesIO()
     torch.save(response_data, buf)
     resp_bytes = buf.getvalue()
 
     logger.info(
-        "Completed request: %d invokes, %d saves (%s), %d bytes response",
+        "Completed request: %d invokes, %d saves (%s), %d errors, %d bytes response",
         len(entries),
         len(all_saves),
         ", ".join(all_saves.keys()) if all_saves else "none",
+        len(errors),
         len(resp_bytes),
     )
     return Response(content=resp_bytes, media_type="application/octet-stream")

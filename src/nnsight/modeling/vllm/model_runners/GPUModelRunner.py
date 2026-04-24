@@ -191,16 +191,20 @@ class NNsightGPUModelRunner(GPUModelRunner):
 
         # Collect deferred exceptions from mediators, keyed by request ID.
         # Each invoke has its own mediator and its own exception.
-        # The wrapped exception can't be pickled (dynamic class), so send type + message.
+        # The wrapped exception can't be pickled (dynamic class), so we ship
+        # a DeferredError dict (type_name, message, traceback, is_control_flow).
+        # See ``intervention.errors.capture_deferred``.
+        from ....intervention.errors import capture_deferred
+
         exceptions = {}
         for base_id, mediator, internal_key in matched:
-            if mediator._deferred_exception is not None:
-                exc = mediator._deferred_exception
-                exceptions[base_id] = {
-                    "type": type(exc).__bases__[0].__name__ if hasattr(type(exc), "__bases__") else type(exc).__name__,
-                    "message": str(exc),
-                }
+            entry = capture_deferred(mediator, req_id=base_id)
+            if entry is not None:
+                exceptions[base_id] = entry
                 mediator._deferred_exception = None
+                mediator._deferred_type_name = None
+                mediator._deferred_traceback = None
+                mediator._deferred_is_control_flow = False
 
         if exceptions:
             saves["__nnsight_exceptions__"] = exceptions

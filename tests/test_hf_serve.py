@@ -973,6 +973,78 @@ class TestErrorIsolation:
         )
         assert logits.abs().max().item() > 0
 
+    def test_failing_request_error_payload_shape(self, model):
+        """Failed invoke's ``__error__`` payload is a ``DeferredError`` dict.
+
+        Validates the wire contract between ``_step`` and the HTTP
+        handler: the payload carries type_name / message / traceback /
+        is_control_flow, not a bare string. This is what
+        ``surface_server_errors`` expects on the client side.
+        """
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+        server = VanillaBatchServer(model, max_batch_size=2)
+        server.start()
+        backend = self._make_collecting_backend(server)
+
+        err_payload = None
+        try:
+            # Intercept the raw submit path to pull the saves dict before
+            # ``push`` discards the ``__error__`` key (which is not a
+            # user-saved variable name).
+            captured = {}
+
+            from nnsight.intervention.backends import Backend
+            from nnsight.intervention.tracing.globals import Globals
+
+            class CapturingBackend(Backend):
+                def __call__(self_inner, tracer):
+                    if tracer is None:
+                        return
+                    interventions = Backend.__call__(self_inner, tracer)
+                    try:
+                        Globals.enter()
+                        _args, kwargs = tracer._setup_interleaver(interventions)
+                        entries = server.build_entries(kwargs)
+                        tracer.mediators.clear()
+                        pending = [(e, server.submit(e)) for e in entries]
+                    finally:
+                        Globals.exit()
+                    for entry, event in pending:
+                        event.wait(timeout=30.0)
+                        captured[entry.req_id] = server.get_result(entry.req_id)
+
+            with model.trace("Hello", backend=CapturingBackend()):
+                _ = model.lm_head.no_such_attr  # AttributeError in worker
+
+            assert captured, "capturing backend got no results"
+            for req_id, saves in captured.items():
+                if saves and "__error__" in saves:
+                    err_payload = saves["__error__"]
+                    break
+        finally:
+            server.stop()
+            self._reset_interleaver(model)
+
+        assert err_payload is not None, (
+            "expected an __error__ payload on the failing request"
+        )
+        assert isinstance(err_payload, dict), (
+            f"__error__ must be a DeferredError dict, got {type(err_payload)}"
+        )
+        assert err_payload.get("type_name") == "AttributeError", (
+            f"expected type_name='AttributeError', got {err_payload.get('type_name')!r}"
+        )
+        assert "no_such_attr" in err_payload.get("message", ""), (
+            f"message should reference the bad attribute: {err_payload.get('message')!r}"
+        )
+        assert err_payload.get("traceback"), (
+            "traceback must be captured for debugging across the wire"
+        )
+        assert err_payload.get("is_control_flow") is False, (
+            "AttributeError is not control flow"
+        )
+
 
 # ------------------------------------------------------------------
 # Multi-GPU: cache merge/split must respect per-layer devices under

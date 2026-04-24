@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 import httpx
 import torch
 
+from ..errors import surface_server_errors
 from ..tracing.util import wrap_exception
 from ...schema.request import RequestModel
 from .base import Backend
@@ -98,14 +99,28 @@ class LocalServeBackend(Backend):
             raise wrap_exception(e, tracer.info) from None
 
         if self.blocking:
-            saves = self._send(data, compress)
+            saves, errors = self._send(data, compress)
+            # Push saves FIRST so partial successes survive the raise —
+            # matches local-trace semantics where values saved before
+            # the error are still accessible in the caller's frame.
             tracer.push(saves)
+            surface_server_errors(errors, context="[nnsight-serve]")
         else:
             future = _pool.submit(self._send, data, compress)
+            # Store the raw future on the tracer. The caller's
+            # ``tracer.collect()`` is responsible for awaiting it,
+            # pushing saves, and calling ``surface_server_errors``.
+            # See ``tracing/tracer.py::collect``.
             tracer._serve_future = future
 
-    def _send(self, data: bytes, compress: bool) -> Dict[str, Any]:
-        """Send serialized request, return saves dict."""
+    def _send(self, data: bytes, compress: bool) -> tuple[Dict[str, Any], list]:
+        """Send serialized request, return ``(saves, errors)``.
+
+        ``errors`` is a list of ``DeferredError`` dicts (may be empty).
+        Callers are responsible for invoking ``surface_server_errors``
+        AFTER pushing saves so partial-success values land in the
+        caller's frame before any exception is raised.
+        """
         headers = {
             "Content-Type": "application/octet-stream",
             "nnsight-compress": str(compress),
@@ -133,4 +148,4 @@ class LocalServeBackend(Backend):
             map_location="cpu",
             weights_only=False,
         )
-        return result.get("saves", {})
+        return result.get("saves", {}), result.get("errors", [])
