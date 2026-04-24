@@ -143,10 +143,14 @@ class Interleaver:
             tracer (InterleavingTracer): The tracer object that created this interleaver.
             batcher (Batcher): The batcher object that manages the slice of inputs associtated with each mediator.
         """
-        self.initialize(mediators, tracer, batcher)
-
+        # Must be set BEFORE ``initialize`` — the invariant assertion in
+        # ``initialize`` reads ``self.interleaving`` to refuse resets
+        # mid-session. At first construction we're definitively not
+        # interleaving yet.
         self._interleaving = False
         self.hook_handles = []
+
+        self.initialize(mediators, tracer, batcher)
         # User-code exceptions are always stored on
         # ``mediator._deferred_exception`` (see ``handle_exception_event``)
         # so a single failing intervention never tanks its co-batched
@@ -186,6 +190,25 @@ class Interleaver:
         tracer: InterleavingTracer,
         batcher: Batcher = None,
     ):
+
+        # Resetting ``self.current = None`` and replacing ``self.mediators``
+        # while an active interleaving session is still running causes a
+        # race: a background worker's ``Mediator.start()`` relies on
+        # ``current = self`` staying stable between ``worker.start()``
+        # and the worker's first ``.output`` access. This was the bug
+        # fixed by commit 0bd5b80 — HTTP handlers avoided it by passing
+        # ``init_interleaver=False``, but nothing enforced it in code.
+        # Fail loudly instead so a future handler that forgets the flag
+        # doesn't silently reintroduce intermittent races under load.
+        if self.interleaving:
+            raise RuntimeError(
+                "Cannot Interleaver.initialize() while interleaving is "
+                "active. Handler paths that share model._interleaver with "
+                "a background execution thread must call "
+                "tracer._setup_interleaver(fn, init_interleaver=False) and "
+                "read mediators from tracer.mediators directly. See "
+                "tracing/tracer.py::_setup_interleaver for the contract."
+            )
 
         self.mediators: List[Mediator] = mediators
 

@@ -52,6 +52,20 @@ def main():
 
     # Create model with async engine.
     model = VLLM(args.model, mode="async", dispatch=True, **vllm_kwargs)
+
+    # Startup invariant: the engine MUST be dispatched before we accept
+    # any request. Handlers no longer dispatch on-demand (the prior
+    # defensive ``if not _model.dispatched: _model.dispatch()`` was a
+    # TOCTOU hazard under concurrent first-requests); instead they
+    # return 503 if this invariant is violated. Fail loudly at startup
+    # so the operator sees the error immediately.
+    if not model.dispatched:
+        raise RuntimeError(
+            "VLLM(..., dispatch=True) completed without setting "
+            "model.dispatched=True. Refusing to serve; check the engine "
+            "initialization path."
+        )
+
     set_model(model)
 
     if args.api_key:

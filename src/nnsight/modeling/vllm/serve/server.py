@@ -97,6 +97,33 @@ async def generate(request: Request):
     fn = request_model.interventions
     tracer = request_model.tracer
 
+    # Engine must be dispatched before we can compile a trace against it.
+    # The CLI asserts this at startup (``cli.py``), so hitting this branch
+    # at handler entry indicates an inconsistent server state — return
+    # 503 rather than silently calling ``dispatch()`` from an HTTP handler.
+    # The prior defensive dispatch was a TOCTOU hazard: two concurrent
+    # first-requests could both see ``dispatched=False`` and race into
+    # ``dispatch()``, leaving the Envoy tree in whichever order the last
+    # ``_update`` happened to finish. ``MetaMixin.dispatch`` now has its
+    # own idempotency lock so that race is closed at the source as well,
+    # but the right place to gate engine readiness is still at startup.
+    if not _model.dispatched:
+        raise HTTPException(
+            status_code=503,
+            detail="Engine not dispatched. Server startup should have "
+                   "ensured dispatch before accepting requests.",
+        )
+
+    # NOTE: The compile block below (Globals.enter → _setup_interleaver →
+    # _serialize_mediators → clear → Globals.exit) must remain
+    # synchronous. Tracers are per-request (fresh from
+    # ``RequestModel.deserialize``), so two concurrent handlers don't
+    # corrupt each other's tracer state — but ``Globals.cache`` is
+    # process-wide. Under asyncio's single-loop scheduling the block is
+    # atomic today because there's no ``await`` inside it. Adding an
+    # ``await`` here (without also adding an ``asyncio.Lock``) would
+    # open a check-while-mutating window on the shared cache. Extract
+    # any async work outside this block.
     try:
         Globals.enter()
 
@@ -106,11 +133,9 @@ async def generate(request: Request):
         # ``process_new_reqs_serialized`` → ``_start_mediator_now``.
         # Calling ``initialize`` here would reset ``interleaver.current``
         # to ``None`` and race with a concurrent ``Mediator.start()``.
+        # ``Interleaver.initialize`` now asserts this invariant in code,
+        # so a future handler that forgets the flag fails loudly.
         args, kwargs = tracer._setup_interleaver(fn, init_interleaver=False)
-
-        if not _model.dispatched:
-            # Should already be dispatched by cli.py, but just in case.
-            _model.dispatch()
 
         # Serialize mediators into SamplingParams.extra_args.
         # Pass tracer.mediators explicitly because we skipped initialize()
