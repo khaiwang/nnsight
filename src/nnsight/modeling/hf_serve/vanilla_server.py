@@ -761,6 +761,23 @@ class VanillaBatchServer:
         # -- 5. Forward pass --
         if has_mediators:
             batch_req_ids = [item.request.req_id for item in scheduled]
+            # ``num_tokens_map = {req_id: 1}`` is intentional for vanilla's
+            # ``[batch_size, max_input_len, hidden]`` padded layout — NOT a
+            # bug. The base ``Batcher`` narrows on dim 0 (per-row), so
+            # ``mediator.batch_group = [row_idx, 1]`` is the correct slice
+            # descriptor regardless of how many prompt tokens a request
+            # contributes. Changing to ``item.num_tokens`` would break
+            # vanilla because ``total_batch_size = sum(last_batch_group)``
+            # would no longer equal ``acts.shape[0]`` and the narrow
+            # check (``_narrow``: ``if acts.shape[0] == total_batch_size``)
+            # would fail silently, returning un-narrowed full-batch tensors.
+            #
+            # vLLM's packed ``[total_tokens, hidden]`` layout and HF paged's
+            # ``cu_seq_lens``-indexed layout DO need real per-request token
+            # counts, and those paths supply them correctly
+            # (``GPUModelRunner`` reads ``scheduler_output.num_scheduled_tokens``;
+            # ``NNsightCBManager`` reads ``cu_seq_lens``). Vanilla is
+            # structurally different and the hardcoded 1 is the right value.
             num_tokens_map = {item.request.req_id: 1 for item in scheduled}
             helper.process_batch_groups(num_tokens_map, batch_req_ids, model)
             model._interleaver.batcher.needs_batching = batch_size > 1
