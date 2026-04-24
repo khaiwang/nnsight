@@ -36,6 +36,7 @@ Pad-and-mask strategy:
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -54,6 +55,9 @@ from ..common.request_helper import NNsightRequestHelper
 
 if TYPE_CHECKING:
     from ..language import LanguageModel
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -398,30 +402,31 @@ class VanillaBatchServer:
                 except Empty:
                     continue
 
+            # ``_step_with_rollback`` handles its own per-batch failures
+            # via ``_fail_scheduled``. The catch-all here is a "should
+            # never fire" safety net — if an exception escapes the
+            # rollback wrapper (e.g. bug in ``_fail_scheduled``,
+            # unexpected ``_schedule`` failure), log loudly and scope
+            # cleanup to whatever batch was visible. Do NOT tank
+            # ``self._active`` indiscriminately: siblings that weren't
+            # in the failing scheduled batch are innocent until proven
+            # guilty. The prior indiscriminate behavior was a latent
+            # blast-radius hazard (Problem A of C5).
+            scheduled: List[ScheduledItem] = []
             try:
                 scheduled = self._schedule()
                 if scheduled:
-                    self._step(scheduled)
+                    self._step_with_rollback(scheduled)
             except Exception as e:
-                # Infrastructure failure (CUDA OOM, cache mismatch, ...) —
-                # per-mediator user-code failures are deferred and handled
-                # in ``_step`` itself. Anything reaching here is shared
-                # state corruption and we have to tank the scheduled batch.
-                # Shape the error payload the same way as per-request
-                # failures so the client surfacing path handles it uniformly.
-                import traceback as _tb
-                err_entry = {
-                    "type_name": type(e).__name__,
-                    "message": str(e),
-                    "traceback": "".join(
-                        _tb.format_exception(type(e), e, e.__traceback__)
-                    ),
-                    "is_control_flow": False,
-                }
-                for req_id in list(self._active.keys()):
-                    entry = dict(err_entry)
-                    entry["req_id"] = req_id
-                    self._finish_request(req_id, {"__error__": entry})
+                logger.exception(
+                    "Unexpected exception in generation loop — this should "
+                    "have been caught inside _step_with_rollback via "
+                    "_fail_scheduled. Scoping cleanup to the %d scheduled "
+                    "requests visible at failure time.",
+                    len(scheduled),
+                )
+                if scheduled:
+                    self._fail_scheduled(scheduled, e)
 
     def _drain_queue(self):
         """Move submitted requests from queue into pending list."""
@@ -568,12 +573,127 @@ class VanillaBatchServer:
     # Single step: pad-and-mask mixed batch
     # ------------------------------------------------------------------
 
+    def _step_with_rollback(self, scheduled: List[ScheduledItem]) -> None:
+        """Run ``_step`` with per-batch failure scoping.
+
+        On any exception, invoke ``_fail_scheduled`` to:
+        - finalize the scheduled batch with ``__error__`` (and ONLY
+          the scheduled batch — innocent siblings in ``_active`` are
+          untouched).
+        - reset per-step shared state (``_interleaver.mediators``,
+          ``helper._batch_req_ids``, etc.) so the next step starts clean.
+        - drop helper.mediators entries for the scheduled req_ids so
+          they don't linger as orphans (pre-fix memory leak: each
+          failed request left a stale dict entry until process exit).
+
+        This is the entry point called by ``_generation_loop``.
+        Tests that patch ``_step`` directly exercise the inner method;
+        the rollback wrapping is applied here.
+        """
+        try:
+            self._step(scheduled)
+        except Exception as e:
+            self._fail_scheduled(scheduled, e)
+
+    def _fail_scheduled(
+        self, scheduled: List[ScheduledItem], exc: Exception,
+    ) -> None:
+        """Finalize ONLY the scheduled batch with ``__error__`` and reset
+        per-step shared state.
+
+        Scope is the scheduled batch, not ``self._active``. Requests
+        currently in ``_active`` but not in ``scheduled`` are untouched
+        — the failure didn't affect them.
+
+        Idempotent: safe to call from both ``_step_with_rollback``'s
+        inner except AND from ``_generation_loop``'s outer safety-net
+        catch-all. Double-invocation for the same batch is a no-op
+        because ``_finish_request`` pops from ``_active`` on first
+        call (so the second call's state checks see nothing to do).
+        """
+        import traceback as _tb
+
+        err_envelope = {
+            "type_name": type(exc).__name__,
+            "message": str(exc),
+            "traceback": "".join(
+                _tb.format_exception(type(exc), exc, exc.__traceback__)
+            ),
+            "is_control_flow": False,
+        }
+
+        helper = self.request_helper
+        model = self.model
+        scheduled_ids = {item.request.req_id for item in scheduled}
+
+        # Cancel stranded mediator workers for the scheduled batch.
+        # ``Interleaver.__enter__`` started a worker thread per mediator
+        # before forward; if forward raised mid-way, those workers are
+        # stuck waiting on condition variables. Cancel so they unwind.
+        # Best-effort: cancel itself failing shouldn't block finalization.
+        for req_id in scheduled_ids:
+            med = helper.mediators.get(req_id)
+            if med is not None:
+                try:
+                    med.cancel()
+                except Exception:
+                    logger.exception(
+                        "Failed to cancel mediator for req_id=%s during "
+                        "batch failure cleanup; continuing.", req_id,
+                    )
+
+        # Clean helper state for the scheduled requests using the same
+        # finalize-cleanup sequence as the normal finish path (see
+        # ``_step``'s per-request failure finalization). If cleanup
+        # itself fails (cleanup inside a failure handler is risky),
+        # fall back to directly dropping the helper.mediators entries
+        # so we don't leak memory.
+        try:
+            matched = helper.match_req_ids(scheduled_ids, strip_suffix=False)
+            finished_keys = helper.finalize_mediators(
+                matched, scheduled_ids, model,
+            )
+            _, removals = helper.collect_saves(matched, finished_keys)
+            helper.cleanup_finished(finished_keys, removals)
+        except Exception:
+            logger.exception(
+                "helper cleanup failed during batch failure handling; "
+                "falling back to direct mediator-dict removal to avoid "
+                "leak. req_ids=%s", scheduled_ids,
+            )
+            for req_id in scheduled_ids:
+                helper.mediators.pop(req_id, None)
+
+        # Reset per-step shared state on the interleaver. The next
+        # ``_step`` call's ``process_batch_groups`` rebuilds all of
+        # these, so resetting here is defensive (clean slate) rather
+        # than strictly required — but it also drops references so
+        # GC can reclaim the failed step's mediators immediately.
+        model._interleaver.mediators = []
+        model._interleaver.batcher.last_batch_group = None
+        model._interleaver.batcher.needs_batching = False
+        helper._batch_req_ids = []
+        helper._num_scheduled_tokens = {}
+
+        # Finalize per-request with the error envelope. After this,
+        # each request is popped from ``_active`` and its caller's
+        # signal is set (see ``_finish_request``).
+        for req_id in scheduled_ids:
+            entry = dict(err_envelope)
+            entry["req_id"] = req_id
+            self._finish_request(req_id, {"__error__": entry})
+
     def _step(self, scheduled: List[ScheduledItem]):
         """Run one forward pass for all scheduled requests.
 
         Builds a single padded batch combining prefill and decode
         requests. KV caches are left-padded to the same length;
         the attention mask marks real vs padding positions.
+
+        Called via ``_step_with_rollback`` from ``_generation_loop``;
+        any exception from this method is caught by the rollback
+        wrapper and routed through ``_fail_scheduled`` to scope
+        failure to the scheduled batch only.
         """
         model = self.model
         helper = self.request_helper
