@@ -7,6 +7,7 @@ Run with:
 
 import pytest
 import torch
+from transformers import GenerationConfig
 
 # Skip CB-specific tests if transformers doesn't have CB support
 try:
@@ -79,7 +80,7 @@ class TestVanillaServer:
         req = VanillaRequest(
             req_id="test_0",
             token_ids=[1, 2, 3],
-            gen_kwargs={"max_new_tokens": 5},
+            generation_config=GenerationConfig(max_new_tokens=5),
             mediator=None,
             trace_id="trace_0",
             saved_names=[],
@@ -116,7 +117,7 @@ class TestVanillaServer:
         # Add a request with 25 prompt tokens (exceeds budget of 10)
         req = VanillaRequest(
             req_id="test_0", token_ids=list(range(25)),
-            gen_kwargs={"max_new_tokens": 5}, mediator=None,
+            generation_config=GenerationConfig(max_new_tokens=5), mediator=None,
             trace_id="t0", saved_names=[], expected_count=1,
         )
         server._pending.append(req)
@@ -130,7 +131,7 @@ class TestVanillaServer:
             active = ActiveRequest(
                 req_id=vr.req_id, prompt_ids=vr.token_ids,
                 generated_ids=[], max_new_tokens=5,
-                eos_token_id=eos_id or -1,
+                eos_token_ids={eos_id} if eos_id is not None else set(),
                 past_key_values=DynamicCache(),
                 prefilled_len=0, cache_mask=[],
             )
@@ -158,7 +159,7 @@ class TestVanillaServer:
         decode_req = ActiveRequest(
             req_id="decode_0", prompt_ids=[1, 2, 3],
             generated_ids=[4], max_new_tokens=10,
-            eos_token_id=-1, past_key_values=DynamicCache(),
+            eos_token_ids=set(), past_key_values=DynamicCache(),
             prefilled_len=3, cache_mask=[1, 1, 1, 1],
         )
         server._active["decode_0"] = decode_req
@@ -166,7 +167,7 @@ class TestVanillaServer:
         # Add a pending prefill request
         pending = VanillaRequest(
             req_id="prefill_0", token_ids=list(range(20)),
-            gen_kwargs={"max_new_tokens": 5}, mediator=None,
+            generation_config=GenerationConfig(max_new_tokens=5), mediator=None,
             trace_id="t1", saved_names=[], expected_count=1,
         )
         server._pending.append(pending)
@@ -175,7 +176,7 @@ class TestVanillaServer:
             active = ActiveRequest(
                 req_id=vr.req_id, prompt_ids=vr.token_ids,
                 generated_ids=[], max_new_tokens=5,
-                eos_token_id=-1, past_key_values=DynamicCache(),
+                eos_token_ids=set(), past_key_values=DynamicCache(),
                 prefilled_len=0, cache_mask=[],
             )
             server._active[vr.req_id] = active
@@ -564,8 +565,8 @@ class TestCrossRequestBatching:
                 eos_id = eos_id[0]
             active = ActiveRequest(
                 req_id=vr.req_id, prompt_ids=vr.token_ids,
-                generated_ids=[], max_new_tokens=vr.gen_kwargs.get("max_new_tokens", 5),
-                eos_token_id=eos_id or -1,
+                generated_ids=[], max_new_tokens=vr.generation_config.max_new_tokens or 5,
+                eos_token_ids={eos_id} if eos_id is not None else set(),
                 past_key_values=DynamicCache(),
                 prefilled_len=0, cache_mask=[],
             )
@@ -580,7 +581,7 @@ class TestCrossRequestBatching:
                 tokens = model.tokenizer(prompt, return_tensors="pt")["input_ids"][0].tolist()
                 req = VanillaRequest(
                     req_id=req_id, token_ids=tokens,
-                    gen_kwargs={"max_new_tokens": 5}, mediator=None,
+                    generation_config=GenerationConfig(max_new_tokens=5), mediator=None,
                     trace_id=f"trace_{req_id}", saved_names=[], expected_count=1,
                 )
                 return await server.submit_async(req)
@@ -613,7 +614,7 @@ class TestCrossRequestBatching:
         async def check():
             req = VanillaRequest(
                 req_id="test_future", token_ids=[1, 2, 3],
-                gen_kwargs={"max_new_tokens": 1}, mediator=None,
+                generation_config=GenerationConfig(max_new_tokens=1), mediator=None,
                 trace_id="t", saved_names=[], expected_count=1,
             )
             future = server.submit_async(req)
@@ -633,7 +634,7 @@ class TestCrossRequestBatching:
 
         req = VanillaRequest(
             req_id="test_event", token_ids=[1, 2, 3],
-            gen_kwargs={"max_new_tokens": 1}, mediator=None,
+            generation_config=GenerationConfig(max_new_tokens=1), mediator=None,
             trace_id="t", saved_names=[], expected_count=1,
         )
         event = server.submit(req)
@@ -1188,7 +1189,7 @@ class TestMultiGPUCache:
                 prompt_ids=[0] * seq_len,
                 generated_ids=[],
                 max_new_tokens=1,
-                eos_token_id=-1,
+                eos_token_ids=set(),
                 past_key_values=make_cache_on(torch.device("cuda:0")),
                 prefilled_len=seq_len,
                 cache_mask=[1] * seq_len,

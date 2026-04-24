@@ -43,8 +43,9 @@ from queue import Queue, Empty
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import torch
-from transformers import DynamicCache
+from transformers import DynamicCache, GenerationConfig
 from transformers.cache_utils import DynamicLayer
+from transformers.generation.logits_process import LogitsProcessorList
 
 from ...intervention.batching import Batcher
 from ...intervention.errors import capture_deferred
@@ -57,10 +58,21 @@ if TYPE_CHECKING:
 
 @dataclass
 class VanillaRequest:
-    """A pending request submitted to the server."""
+    """A pending request submitted to the server.
+
+    Carries a full ``GenerationConfig`` so the server delegates sampling
+    (temperature, top_p, top_k, repetition_penalty, ...) and EOS handling
+    to HF's own primitives — ``model._get_logits_processor`` and the
+    ``LogitsProcessorList`` it returns — rather than reimplementing a
+    subset inline. This is how the paged continuous-batching path
+    (``NNsightCBProcessor._sample``) already works; vanilla used to
+    carry a one-key ``gen_kwargs`` dict and silently ignore everything
+    else, which made ``with model.trace(..., temperature=0.7,
+    do_sample=True):`` come back deterministic.
+    """
     req_id: str
     token_ids: List[int]
-    gen_kwargs: Dict[str, Any]
+    generation_config: GenerationConfig
     mediator: Any
     trace_id: str
     saved_names: List[str]
@@ -74,13 +86,19 @@ class ActiveRequest:
     Tracks both prefill progress (``prefilled_len``) and decode state.
     ``cache_mask`` records which positions in the KV cache are real (1)
     vs padding (0) from batch merging.
+
+    ``eos_token_ids`` is a set (not a scalar) because HF model configs
+    like Llama 3 and Qwen expose ``eos_token_id`` as a list of valid
+    termination tokens. Collapsing to the first element (the pre-fix
+    behavior) caused generation to run past the real end-of-turn token.
     """
     req_id: str
     prompt_ids: List[int]
     generated_ids: List[int]
     max_new_tokens: int
-    eos_token_id: int
+    eos_token_ids: set
     past_key_values: Optional[DynamicCache]
+    generation_config: Optional[GenerationConfig] = None
     prefilled_len: int = 0
     cache_mask: List[int] = field(default_factory=list)
     finished: bool = False
@@ -223,7 +241,6 @@ class VanillaBatchServer:
         """
         input_ids = batched_kwargs.get("input_ids")
         attention_mask = batched_kwargs.get("attention_mask")
-        max_new_tokens = batched_kwargs.pop("max_new_tokens", 20)
 
         prompts = []
         if input_ids is not None:
@@ -254,13 +271,24 @@ class VanillaBatchServer:
         trace_id = str(uuid.uuid4())
         expected_count = len(input_mediators)
 
+        # Build one ``GenerationConfig`` for the whole trace. All invokes
+        # in a batch share the user's kwargs (trace-level), so one config
+        # is attached to every ``VanillaRequest`` below. This is the same
+        # pattern ``model.generate()`` uses internally: start from the
+        # model default, override with user kwargs, validate.
+        #
+        # ``_build_generation_config`` pops consumed keys from
+        # ``batched_kwargs`` so leftover HF-level kwargs (``input_ids``,
+        # ``attention_mask``) stay put for downstream use.
+        gen_cfg = self._build_generation_config(batched_kwargs)
+
         entries = []
         for idx, mediator in enumerate(input_mediators):
             req_id = f"nns_{trace_id}_{idx}"
             entries.append(VanillaRequest(
                 req_id=req_id,
                 token_ids=prompts[idx] if idx < len(prompts) else [],
-                gen_kwargs={"max_new_tokens": max_new_tokens},
+                generation_config=gen_cfg,
                 mediator=mediator,
                 trace_id=trace_id,
                 saved_names=saved_names,
@@ -268,6 +296,61 @@ class VanillaBatchServer:
             ))
 
         return entries
+
+    def _build_generation_config(self, batched_kwargs: dict) -> GenerationConfig:
+        """Merge user kwargs with the model's default ``GenerationConfig``.
+
+        Fields consumed here (``max_new_tokens``, ``temperature``,
+        ``top_p``, ``top_k``, ``do_sample``, ``repetition_penalty``,
+        ``eos_token_id``, ``pad_token_id``, ``min_new_tokens``,
+        ``no_repeat_ngram_size``, etc.) are popped from
+        ``batched_kwargs`` so the caller doesn't forward them again.
+
+        Rejects configurations that continuous batching cannot honor
+        (``num_beams > 1``, ``num_return_sequences > 1``) with a clear
+        error rather than silently collapsing — the equivalence claim
+        to ``model.generate()`` is the whole design contract of the
+        vanilla path, and silent divergence breaks it.
+        """
+        # Start from the model's default generation config. ``from_model_config``
+        # is the official entry point; it works with both HF model-config objects
+        # and dicts.
+        base = GenerationConfig.from_model_config(self.model._model.config)
+
+        # Every attribute on a default-constructed ``GenerationConfig`` is
+        # eligible to override. We intersect with what the user passed so we
+        # don't shadow a field with ``None`` from an unused kwarg slot.
+        default_fields = set(vars(GenerationConfig()).keys())
+        overrides = {
+            k: batched_kwargs.pop(k) for k in list(batched_kwargs.keys())
+            if k in default_fields
+        }
+
+        if overrides:
+            base.update(**overrides)
+
+        # Reject configurations this server can't represent. Beam search
+        # and multi-return-sequence require special batch construction
+        # that continuous batching doesn't support — silently collapsing
+        # them would diverge from ``model.generate()`` output.
+        if (base.num_beams or 1) > 1:
+            raise ValueError(
+                "VanillaBatchServer does not support beam search (num_beams > 1). "
+                "Use local model.generate() for beam search."
+            )
+        if (base.num_return_sequences or 1) > 1:
+            raise ValueError(
+                "VanillaBatchServer does not support num_return_sequences > 1. "
+                "Each invoke produces a single sequence; launch multiple invokes "
+                "for multiple samples."
+            )
+
+        # HF's own validator catches contradictions like do_sample=True +
+        # temperature=0.0, top_p > 1, etc. Fail fast at admission instead of
+        # silently producing wrong output at sampling time.
+        base.validate()
+
+        return base
 
     # ------------------------------------------------------------------
     # Submit and collect
@@ -350,19 +433,33 @@ class VanillaBatchServer:
                 break
 
     def _activate_request(self, req: VanillaRequest) -> ActiveRequest:
-        """Create an ActiveRequest from a pending VanillaRequest."""
-        eos_id = getattr(self.model._model.config, "eos_token_id", None)
-        if isinstance(eos_id, list):
-            eos_id = eos_id[0]
-        if eos_id is None:
-            eos_id = -1
+        """Create an ActiveRequest from a pending VanillaRequest.
+
+        EOS tokens flow from the request's ``generation_config`` first
+        (so per-trace overrides take effect) and fall back to the model
+        config. Carried as a set to honor multi-EOS configs (Llama 3
+        lists ``[128001, 128008, 128009]``; collapsing to index 0
+        skips the real end-of-turn token).
+        """
+        cfg = req.generation_config
+        eos = cfg.eos_token_id if cfg is not None and cfg.eos_token_id is not None \
+              else getattr(self.model._model.config, "eos_token_id", None)
+        if isinstance(eos, int):
+            eos_ids = {eos}
+        elif isinstance(eos, list):
+            eos_ids = set(eos)
+        else:
+            eos_ids = set()
+
+        max_new_tokens = (cfg.max_new_tokens if cfg is not None else None) or 20
 
         active = ActiveRequest(
             req_id=req.req_id,
             prompt_ids=req.token_ids,
             generated_ids=[],
-            max_new_tokens=req.gen_kwargs.get("max_new_tokens", 20),
-            eos_token_id=eos_id,
+            max_new_tokens=max_new_tokens,
+            eos_token_ids=eos_ids,
+            generation_config=cfg,
             past_key_values=DynamicCache(),
             prefilled_len=0,
             cache_mask=[],
@@ -619,7 +716,16 @@ class VanillaBatchServer:
                 med._deferred_is_control_flow = False
 
         # -- 7. Sample and update state --
+        # Delegate logit transformations (temperature, top_p, top_k,
+        # repetition_penalty, ...) to HF's ``LogitsProcessorList``, built
+        # from each request's ``GenerationConfig`` via the same helper
+        # ``model.generate()`` uses. This is what makes ``with
+        # model.trace(..., temperature=0.7, do_sample=True):`` actually
+        # stochastic — vanilla used to hand-roll a bare argmax that
+        # silently ignored every sampling kwarg.
         logits = outputs.logits[:, -1, :]  # [batch, vocab] — last position (left-padded)
+
+        next_tokens = self._sample_next_tokens(logits, scheduled, input_ids)
 
         finished_ids = set()
         for i, item in enumerate(scheduled):
@@ -634,12 +740,12 @@ class VanillaBatchServer:
                     continue
                 # Prefill just completed — sample first decode token
 
-            next_token = logits[i].argmax(dim=-1).item()
+            next_token = int(next_tokens[i].item())
             req.generated_ids.append(next_token)
 
             if req.num_generated >= req.max_new_tokens:
                 finished_ids.add(req.req_id)
-            elif next_token == req.eos_token_id:
+            elif next_token in req.eos_token_ids:
                 finished_ids.add(req.req_id)
 
         # -- 7b. Finalize failed requests with __error__ --
@@ -676,6 +782,112 @@ class VanillaBatchServer:
 
             for req_id in finished_ids:
                 self._finish_request(req_id, per_req.get(req_id, {}))
+
+    # ------------------------------------------------------------------
+    # Sampling
+    # ------------------------------------------------------------------
+
+    def _sample_next_tokens(
+        self,
+        logits: torch.Tensor,
+        scheduled: List["ScheduledItem"],
+        step_input_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply HF's ``LogitsProcessorList`` then sample per request's config.
+
+        One ``LogitsProcessorList`` is built per unique ``GenerationConfig``
+        in the batch (in practice all requests in a trace share the same
+        config, so this is usually built once). History-aware processors
+        (``RepetitionPenaltyLogitsProcessor``,
+        ``NoRepeatNGramLogitsProcessor``) need the per-request
+        ``input_ids`` history of shape ``[batch, seq]``; we reconstruct it
+        from ``prompt_ids + generated_ids`` and left-pad to a common
+        length so a single processor call covers the whole batch.
+
+        For ``do_sample=True``, samples via ``multinomial``. Otherwise
+        argmax. Matches what ``model.generate()`` does after the logits
+        processor stage.
+
+        Returns:
+            ``[batch]`` long tensor of next-token ids, aligned with the
+            rows of ``logits`` / ``scheduled``.
+        """
+        batch_size = logits.shape[0]
+        device = logits.device
+        dtype = torch.long
+
+        # Group requests by the id of their GenerationConfig so multiple
+        # configs in one step (rare — would require heterogeneous kwargs
+        # across invokes of one trace) are handled correctly.
+        cfg_groups: Dict[int, tuple] = {}
+        for i, item in enumerate(scheduled):
+            cfg = item.request.generation_config
+            key = id(cfg) if cfg is not None else 0
+            if key not in cfg_groups:
+                cfg_groups[key] = (cfg, [])
+            cfg_groups[key][1].append(i)
+
+        next_tokens = torch.empty(batch_size, dtype=dtype, device=device)
+
+        # Build a padded [batch, max_hist] input_ids tensor covering
+        # every request's full history. The pad token is arbitrary for
+        # the processors that care (they look at the last real tokens);
+        # repetition_penalty scans the whole sequence, so padding with
+        # pad_token_id is safer than 0 to avoid penalizing token 0.
+        pad_id = self.model._model.config.pad_token_id
+        if pad_id is None:
+            pad_id = self.model._model.config.eos_token_id
+            if isinstance(pad_id, list):
+                pad_id = pad_id[0]
+            if pad_id is None:
+                pad_id = 0
+
+        histories = [
+            item.request.prompt_ids + item.request.generated_ids
+            for item in scheduled
+        ]
+        max_hist = max((len(h) for h in histories), default=1)
+        max_hist = max(max_hist, 1)
+        history_ids = torch.full(
+            (batch_size, max_hist), int(pad_id),
+            dtype=dtype, device=device,
+        )
+        for i, h in enumerate(histories):
+            if h:
+                history_ids[i, -len(h):] = torch.tensor(h, dtype=dtype, device=device)
+
+        for cfg, indices in cfg_groups.values():
+            if cfg is None:
+                # No config attached (test plumbing or legacy caller) —
+                # fall back to argmax so tests that bypass build_entries
+                # keep working. The HTTP path always attaches a config.
+                next_tokens[indices] = logits[indices].argmax(dim=-1)
+                continue
+
+            rows = torch.tensor(indices, dtype=torch.long, device=device)
+            row_logits = logits.index_select(0, rows)
+            row_history = history_ids.index_select(0, rows)
+
+            processor = self.model._model._get_logits_processor(
+                generation_config=cfg,
+                input_ids_seq_length=row_history.shape[1],
+                encoder_input_ids=None,
+                prefix_allowed_tokens_fn=None,
+                logits_processor=None,
+                device=device,
+            )
+
+            processed = processor(row_history, row_logits)
+
+            if cfg.do_sample:
+                probs = torch.softmax(processed, dim=-1)
+                sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
+            else:
+                sampled = processed.argmax(dim=-1)
+
+            next_tokens.index_copy_(0, rows, sampled.to(dtype))
+
+        return next_tokens
 
     # ------------------------------------------------------------------
     # Cache merge / split helpers
