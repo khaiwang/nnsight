@@ -515,9 +515,14 @@ class Interleaver:
         # Skipped:
         # - ``Cancelation`` / ``EarlyStopException``: intentional control
         #   flow, never user-visible failures.
-        # - ``TimeoutError``: ``__enter__`` already warned and abandoned
-        #   the worker; raising here would double-surface the same event.
-        #   Servers still see it via direct ``_deferred_exception`` reads.
+        # - ``TimeoutError`` / ``MediatorTimeout``: ``__enter__`` already
+        #   warned and abandoned the worker; raising here would double-
+        #   surface the same event. Servers still see it via direct
+        #   ``_deferred_exception`` reads. ``MediatorTimeout`` is included
+        #   defensively: today ``__enter__`` always converts it to
+        #   ``TimeoutError`` before storing, but a future code path that
+        #   stores ``MediatorTimeout`` directly would otherwise leak past
+        #   the filter.
         deferred = None
         if self._raise_at_exit and exc_type is None:
             for mediator in self.mediators:
@@ -526,7 +531,10 @@ class Interleaver:
                     continue
                 # Clear so a re-entered interleaver doesn't re-raise.
                 mediator._deferred_exception = None
-                if isinstance(exc, (Cancelation, EarlyStopException, TimeoutError)):
+                if isinstance(
+                    exc,
+                    (Cancelation, EarlyStopException, TimeoutError, MediatorTimeout),
+                ):
                     continue
                 deferred = exc
                 break
