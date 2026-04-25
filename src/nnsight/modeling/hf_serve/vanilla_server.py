@@ -818,8 +818,6 @@ class VanillaBatchServer:
             # Apply per-mediator timeout so a hung user intervention
             # can't wedge the shared forward thread.
             model._interleaver.mediator_timeout = self.mediator_timeout
-            helper._batch_req_ids = batch_req_ids
-            helper._num_scheduled_tokens = num_tokens_map
 
             Globals.enter()
             # Per-request error isolation: read each mediator's

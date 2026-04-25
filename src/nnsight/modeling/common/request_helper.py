@@ -28,11 +28,13 @@ class NNsightRequestHelper:
     def __init__(self):
         self.mediators: Dict[str, Any] = {}  # req_id -> Mediator
         self.trace_contexts: Dict[str, dict] = {}  # trace_id -> context
-        # Set per batch step by the engine driver (vLLM ``_update_states``,
-        # HF ``_assign_batch_groups``/vanilla ``_step``) and read by
-        # ``unflatten()``. Initialised here so a fresh helper or a call
-        # before the first batch step is a clean no-op rather than an
-        # ``AttributeError``.
+        # vLLM-only: ``unflatten()`` reads these to map per-row logits
+        # back to per-request mediator slices. Set by
+        # ``GPUModelRunner._update_states`` before each forward pass and
+        # cleared by ``_fail_scheduled`` on the HF vanilla path
+        # (defensively — no HF path actually calls ``unflatten``).
+        # Initialised here so a fresh helper or a call before the first
+        # batch step is a clean no-op rather than an ``AttributeError``.
         self._batch_req_ids: List[str] = []
         self._num_scheduled_tokens: Dict[str, int] = {}
 
