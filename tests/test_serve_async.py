@@ -33,8 +33,18 @@ MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 ET_PROMPT = "The Eiffel Tower is located in the city of"
 MSG_PROMPT = "Madison Square Garden is located in the city of"
 
-if not httpx.get(f"{SERVE_URL}/health", timeout=5.0).status_code == 200:
-    pytest.skip(f"Server not reachable at {SERVE_URL}", allow_module_level=True)
+def _server_is_reachable() -> bool:
+    try:
+        return httpx.get(f"{SERVE_URL}/health", timeout=5.0).status_code == 200
+    except Exception:
+        return False
+
+
+if not _server_is_reachable():
+    pytest.skip(
+        f"nnsight-serve not reachable at {SERVE_URL}. Start the server first.",
+        allow_module_level=True,
+    )
 
 
 @pytest.fixture(scope="module")
