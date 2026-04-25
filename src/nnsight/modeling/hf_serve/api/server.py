@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import uuid
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -88,10 +89,11 @@ async def generate(request: Request):
     body = await request.body()
     compress = request.headers.get("nnsight-compress", "False").lower() == "true"
 
+    request_id = str(uuid.uuid4())
     client_host = request.client.host if request.client else "unknown"
     logger.info(
-        "Received request: %d bytes, compress=%s, client=%s",
-        len(body), compress, client_host,
+        "Received request: id=%s, %d bytes, compress=%s, client=%s",
+        request_id, len(body), compress, client_host,
     )
 
     try:
@@ -99,8 +101,13 @@ async def generate(request: Request):
             body, _persistent_objects, compress
         )
     except Exception as e:
-        logger.exception("Failed to deserialize request")
-        raise HTTPException(status_code=400, detail=f"Deserialization failed: {e}")
+        # Generic 400 to avoid leaking pickle internals; full traceback is
+        # in the server log under this request_id. See I2 / errors.py.
+        from ....intervention.errors import log_invalid_payload
+        raise HTTPException(
+            status_code=400,
+            detail=log_invalid_payload(logger, request_id, e),
+        )
 
     fn = request_model.interventions
     tracer = request_model.tracer
