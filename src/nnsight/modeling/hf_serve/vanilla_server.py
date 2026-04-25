@@ -485,6 +485,16 @@ class VanillaBatchServer:
         threading.Event signals and asyncio.Future signals (the latter
         requires ``call_soon_threadsafe`` because futures can only be
         set from their owning event loop's thread).
+
+        Cross-thread error handling (I7): both ``call_soon_threadsafe``
+        and the eventual ``set_result`` can raise — closed loop after
+        client disconnect raises ``RuntimeError`` synchronously here;
+        a future that became done in a parallel path between our
+        ``done()`` check and the loop callback running raises
+        ``InvalidStateError`` inside that callback. Either raise must
+        be swallowed: if it propagated to ``_generation_loop``'s
+        catch-all, a single client disconnect would tank every
+        co-batched request.
         """
         self._active.pop(req_id, None)
         self._results[req_id] = saves
@@ -492,10 +502,34 @@ class VanillaBatchServer:
         if signal is None:
             return
         if isinstance(signal, asyncio.Future):
-            # Cross-thread: schedule set_result on the owning loop
-            if not signal.done():
-                signal.get_loop().call_soon_threadsafe(
-                    signal.set_result, saves,
+            if signal.done():
+                # Handler already cancelled / completed via another
+                # path; nothing to signal.
+                return
+
+            def _safe_set_result(fut=signal, value=saves, _req=req_id):
+                try:
+                    fut.set_result(value)
+                except asyncio.InvalidStateError:
+                    # Future completed/cancelled between our ``done()``
+                    # check (bg thread) and this callback running on
+                    # the loop thread. Handler already gone or already
+                    # gave up — fine.
+                    logger.debug(
+                        "set_result on already-done future for req %s",
+                        _req,
+                    )
+
+            try:
+                signal.get_loop().call_soon_threadsafe(_safe_set_result)
+            except RuntimeError:
+                # Loop is closed (handler cancelled, client
+                # disconnected, process shutting down). Cannot
+                # signal — log and move on. Critical: do NOT raise
+                # into the bg generation thread.
+                logger.warning(
+                    "Cannot signal req %s: asyncio loop is closed",
+                    req_id,
                 )
         else:
             signal.set()
