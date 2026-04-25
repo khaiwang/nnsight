@@ -1,0 +1,174 @@
+"""Tests for I8' (replacing the original I8 dim guard): startup
+cache-compatibility probe in ``VanillaBatchServer``.
+
+Background
+----------
+``VanillaBatchServer._activate_request`` hardcodes ``DynamicCache()``
+for every request. Models that require a different cache class
+(Mamba/RWKV via ``LinearAttentionLayer``; T5/BART via
+``EncoderDecoderCache``; compile-targeted setups via ``StaticCache``)
+crash somewhere deep in the model forward with a cryptic error
+unrelated to the actual cause.
+
+The probe runs a 1-token forward with a fresh ``DynamicCache`` once
+at server startup. On failure, it raises a clear ``RuntimeError``
+naming the model class, the underlying probe error, and the three
+alternative backends (HF paged, vLLM serve, local generate).
+
+The original I8 framing — a dim guard inside ``_merge_caches`` —
+was based on the assumption that ``DynamicLayer.keys`` could have
+non-4D shapes. Empirically false: the class is contractually 4D
+and subclasses (``QuantizedLayer``, ``DynamicSlidingWindowLayer``)
+preserve that shape. The actual failure mode for unsupported models
+is cache-class mismatch, which manifests *before* ``_merge_caches``
+runs. The probe is the right place to detect it.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+def test_probe_passes_on_dynamic_cache_compatible_model():
+    """GPT-2 uses ``DynamicCache`` natively. Probe must succeed and
+    not crash, signal, or warn.
+    """
+    from nnsight import LanguageModel
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    model = LanguageModel("openai-community/gpt2", device_map="cpu", dispatch=True)
+    server = VanillaBatchServer(model, mediator_timeout=5.0)
+    try:
+        # ``start()`` runs the probe before launching the bg thread.
+        server.start()
+        assert server.is_running()
+        assert getattr(server, "_probed", False) is True
+    finally:
+        server.stop()
+
+
+def test_probe_raises_with_clear_message_when_model_rejects_dynamic_cache():
+    """A model whose forward rejects ``DynamicCache`` (e.g. Mamba,
+    RWKV, encoder-decoder) must surface as a clear ``RuntimeError``
+    naming the model class, the underlying probe error, and the three
+    alternative backends — not propagate the original opaque error.
+    """
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _MambaLikeModel(torch.nn.Module):
+        """Stand-in for an SSM model that can't use DynamicCache.
+        Real Mamba would fail on accessing ``conv_states`` /
+        ``recurrent_states`` from a DynamicLayer; mock that as a
+        TypeError naming the cache class for realism.
+        """
+
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(10, 4)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def forward(self, **kwargs):
+            cache = kwargs.get("past_key_values")
+            raise TypeError(
+                f"Expected MambaCache, got {type(cache).__name__} — this "
+                f"architecture uses LinearAttentionLayer, not DynamicLayer."
+            )
+
+    fake_model = _MambaLikeModel()
+    fake_wrapper = SimpleNamespace(
+        _model=fake_model,
+        _interleaver=SimpleNamespace(worker_context=None),
+    )
+
+    server = VanillaBatchServer.__new__(VanillaBatchServer)
+    server.model = fake_wrapper
+    server.worker_context = None
+    # Bypass __init__ — we only need the bits ``_probe_cache_compatibility``
+    # touches. Mark `_probed` False so the call actually runs.
+    server._probed = False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        server._probe_cache_compatibility()
+
+    msg = str(exc_info.value)
+
+    # Must name the model class so operators know which model they
+    # tried to load.
+    assert "_MambaLikeModel" in msg
+
+    # Must include the underlying probe error so the cause is visible.
+    assert "TypeError" in msg
+    assert "MambaCache" in msg or "LinearAttentionLayer" in msg
+
+    # Must point at the three alternative backends — operators need
+    # to know how to recover.
+    assert "NNsightCBManager" in msg or "paged" in msg.lower()
+    assert "vLLM" in msg or "vllm" in msg
+    assert "model.generate" in msg
+
+    # Original exception preserved as ``__cause__`` — pytest debug
+    # output and operator log readers can chain through.
+    assert isinstance(exc_info.value.__cause__, TypeError)
+
+
+def test_probe_runs_once_across_stop_start_cycles():
+    """``_probed`` flag avoids re-probing on stop/restart. Probing is
+    cheap (1-token forward) but pointless to repeat — same model.
+    """
+    from nnsight import LanguageModel
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    model = LanguageModel("openai-community/gpt2", device_map="cpu", dispatch=True)
+    server = VanillaBatchServer(model, mediator_timeout=5.0)
+
+    # First start: probe runs.
+    probe_calls = {"n": 0}
+    original_probe = server._probe_cache_compatibility
+
+    def counting_probe():
+        probe_calls["n"] += 1
+        return original_probe()
+
+    server._probe_cache_compatibility = counting_probe
+
+    try:
+        server.start()
+        assert probe_calls["n"] == 1
+        server.stop()
+        # Second start: probe must NOT run again.
+        server.start()
+        assert probe_calls["n"] == 1, (
+            f"probe ran {probe_calls['n']} times across stop/start "
+            f"cycles; expected 1"
+        )
+    finally:
+        server.stop()
+
+
+def test_probe_does_not_leak_into_first_real_request():
+    """The probe runs a forward with input_ids=[[0]]. That forward
+    must NOT leave the model in a state that contaminates the first
+    real client request. Smoke-check by running a real trace right
+    after start() and verifying the saves come back correct.
+    """
+    from nnsight import LanguageModel
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    model = LanguageModel("openai-community/gpt2", device_map="cpu", dispatch=True)
+    server = VanillaBatchServer(model, mediator_timeout=10.0)
+    try:
+        server.start()
+        # Smallest possible end-to-end exercise — same shape as
+        # test_hf_serve.py uses for sanity checks.
+        with model.trace("Hello", server=server, max_new_tokens=1):
+            saved = model.lm_head.output.save()
+        # nnsight 0.5+: ``saved`` IS the tensor after the trace exits.
+        assert saved is not None
+        assert saved.shape[-1] == model.config.vocab_size
+    finally:
+        server.stop()

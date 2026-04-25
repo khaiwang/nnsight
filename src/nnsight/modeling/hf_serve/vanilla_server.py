@@ -198,6 +198,18 @@ class VanillaBatchServer:
     def start(self):
         if self._thread is not None and self._thread.is_alive():
             return
+
+        # Cache-compatibility probe: VanillaBatchServer hardcodes
+        # ``DynamicCache()`` for every request (see ``_activate_request``),
+        # so models that require a different cache class fail somewhere
+        # inside the model forward — usually with a cryptic AttributeError
+        # or TypeError that doesn't point at the actual cause. Probe once
+        # at startup and surface a clear error before any request is
+        # served. ``_probed`` flag survives stop()/start() cycles.
+        if not getattr(self, "_probed", False):
+            self._probe_cache_compatibility()
+            self._probed = True
+
         # Install the worker sandbox on the shared interleaver before the
         # bg thread starts. Set unconditionally so prior ``stop()``/
         # ``start()`` cycles pick up a fresh (possibly None) value rather
@@ -209,6 +221,72 @@ class VanillaBatchServer:
             name="vanilla-cb-server",
         )
         self._thread.start()
+
+    def _probe_cache_compatibility(self) -> None:
+        """Verify the wrapped model accepts ``DynamicCache`` for KV state.
+
+        VanillaBatchServer's batching machinery is built around
+        ``DynamicCache``: ``_activate_request`` constructs one per
+        request, ``_merge_caches`` stacks them along the batch dim, and
+        ``_split_cache`` reverses it after the forward. Models with
+        non-standard cache layouts cannot use this path:
+
+        - Mamba / RWKV / SSM-based architectures use
+          ``LinearAttentionLayer`` (``conv_states`` / ``recurrent_states``,
+          no ``.keys`` / ``.values``).
+        - T5 / BART / mBART use ``EncoderDecoderCache`` (separate encoder
+          and decoder sub-caches).
+        - Some compile-targeted setups use ``StaticCache`` (pre-allocated,
+          fixed shape).
+
+        Each of those would crash deep inside the model forward with an
+        opaque error. Probing here gives the operator a clear failure
+        message naming the model class and the right alternative
+        backend.
+
+        Cost: one 1-token forward with ``use_cache=True`` and a fresh
+        ``DynamicCache``. Runs once per ``VanillaBatchServer`` instance,
+        cached across stop/restart cycles.
+        """
+        hf_model = self.model._model
+        # Route the input to wherever the input embedding is — works
+        # under ``device_map="auto"`` shards too, since HF's forward
+        # handles cross-device routing internally from there.
+        embed = hf_model.get_input_embeddings()
+        device = embed.weight.device
+        input_ids = torch.tensor([[0]], dtype=torch.long, device=device)
+        attention_mask = torch.ones((1, 1), dtype=torch.long, device=device)
+        try:
+            with torch.no_grad():
+                hf_model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    past_key_values=DynamicCache(),
+                    use_cache=True,
+                )
+        except Exception as e:
+            raise RuntimeError(
+                f"VanillaBatchServer is incompatible with this model.\n"
+                f"\n"
+                f"  Model class: {type(hf_model).__name__}\n"
+                f"  Probe error: {type(e).__name__}: {e}\n"
+                f"\n"
+                f"VanillaBatchServer hardcodes ``DynamicCache`` for "
+                f"every request (see _activate_request). Models with "
+                f"non-standard cache layouts (Mamba/RWKV via "
+                f"LinearAttentionLayer; T5/BART via EncoderDecoderCache; "
+                f"compile-targeted models via StaticCache) are not "
+                f"supported on this path.\n"
+                f"\n"
+                f"Alternatives:\n"
+                f"  - HF paged path (NNsightCBManager): if the model "
+                f"has a paged-aware HF implementation.\n"
+                f"  - vLLM serve: if the model has a paged-aware vLLM "
+                f"implementation.\n"
+                f"  - Local ``with model.generate(...)`` workflow "
+                f"(no serve): works for any model HF supports, no "
+                f"continuous batching."
+            ) from e
 
     def stop(self, timeout: float = 5.0):
         self._stop.set()
