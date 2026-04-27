@@ -44,11 +44,12 @@ because vanilla forced a `DynamicCache` into a model that wanted a
 
 ## Why we can't just merge anything
 
-For each non-`DynamicCache` class HF supports:
+For each architecture class:
 
-| Cache class | Used by | What "merge" needs |
+| Architecture / cache class | Used by | What full support would need |
 |---|---|---|
 | `DynamicCache` (and `DynamicSlidingWindowLayer`) | most decoder-only LMs (Llama, GPT-2, Mistral, Qwen, GPT-J, Falcon, …) | what we already do — pad shorter to longer along seq, stack along batch |
+| **VLMs (`DynamicCache` text decoder + vision tower)** | LLaVA family, Qwen2-VL, InternVL, Idefics, PaliGemma, BLIP-2, Phi-Vision, DeepSeek-VL2 | extend `VanillaRequest` and `_step` to carry+propagate `pixel_values` / `image_grid_thw` / etc.; handle heterogeneous-resolution images in batch construction; mixed-modal-prefill scheduling. Substantial refactor. |
 | `StaticCache` | compile-targeted setups | pre-allocate at server-max-batch × server-max-seq, write requests into rows; loses the static-address property cudagraphs depend on |
 | `QuantizedCache(DynamicCache)` | KIVI 2/4-bit memory-bound inference | dequantize each request's quantized half, merge in fp, lose memory savings within the step |
 | `EncoderDecoderCache` | T5, BART, mBART | merge two sub-caches with two padding axes; encoder pass needs a separate scheduler shape (one-shot per request) |
@@ -69,11 +70,23 @@ extending it.
 
 `VanillaBatchServer.start()` runs a 1-token `DynamicCache()` forward on
 the wrapped model before launching the bg generation thread. The probe
-checks two things:
+checks three things:
 
-1. **Input acceptance** — the model's forward doesn't reject
+1. **VLM rejection (pre-forward)** — if the model is detected as
+   vision-language / multimodal (cheap config + attribute inspection:
+   `config.vision_config`, `config.image_token_id` /
+   `image_token_index`, `model.vision_tower` / `vision_model`), the
+   probe refuses before running the forward at all. The text decoder
+   in most VLMs (LLaVA, Qwen2-VL, InternVL, Idefics, PaliGemma,
+   BLIP-2, Phi-3-Vision, DeepSeek-VL2) is `DynamicCache`-compatible
+   and would pass the cache checks, BUT vanilla's batch construction
+   doesn't propagate `pixel_values` / `image_grid_thw` / etc. through
+   to the forward. Real image-bearing requests would silently produce
+   text-only generations (coherent but unrelated to the image) —
+   silent corruption, worse than rejecting at startup.
+2. **Input acceptance** — the model's forward doesn't reject
    `past_key_values=DynamicCache()` with a TypeError or AttributeError.
-2. **Output round-trip** — `outputs.past_key_values` from the forward
+3. **Output round-trip** — `outputs.past_key_values` from the forward
    is a `DynamicCache` instance. Mamba and similar SSM-based
    architectures accept the kwarg silently (the signature permits it)
    but return their own cache class on the output (`MambaCausalLMOutput`

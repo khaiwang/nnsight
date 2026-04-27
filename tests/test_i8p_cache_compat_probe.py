@@ -224,6 +224,166 @@ def test_probe_accepts_none_past_key_values_as_failure():
     assert "DynamicCache" in msg
 
 
+def test_probe_rejects_vlm_with_vision_config():
+    """LLaVA / Qwen2-VL / InternVL / Idefics / PaliGemma / BLIP-2 /
+    Phi-3-Vision / DeepSeek-VL2 all expose ``config.vision_config``.
+    Probe must detect and reject before the forward — even if the
+    text decoder would pass the cache checks, batch construction
+    doesn't carry pixel_values, so real image-bearing requests
+    would silently corrupt.
+    """
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _FakeVLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(10, 4)
+            # Mimic LLaVA-style nested vision config.
+            self.config = SimpleNamespace(
+                vision_config=SimpleNamespace(hidden_size=1024),
+            )
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def forward(self, **kwargs):
+            # If the probe gets here, the VLM check failed — text-only
+            # forward would otherwise return a DynamicCache and the
+            # probe would happily pass. Make this fail loudly so the
+            # test surfaces the gap.
+            raise AssertionError(
+                "probe reached forward() — VLM detection didn't fire"
+            )
+
+    fake_wrapper = SimpleNamespace(
+        _model=_FakeVLM(),
+        _interleaver=SimpleNamespace(worker_context=None),
+    )
+    server = VanillaBatchServer.__new__(VanillaBatchServer)
+    server.model = fake_wrapper
+    server.worker_context = None
+    server._probed = False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        server._probe_cache_compatibility()
+
+    msg = str(exc_info.value)
+    # Must name the model class.
+    assert "_FakeVLM" in msg
+    # Must explain the multimodal nature of the rejection.
+    assert "vision-language" in msg.lower() or "multimodal" in msg.lower()
+    # Must surface the actual concern: silent corruption from missing
+    # pixel_values in batch construction.
+    assert "pixel_values" in msg
+    # Must point at the alternatives.
+    assert "model.generate" in msg
+
+
+def test_probe_rejects_vlm_with_image_token_id():
+    """Some VLM configs only expose ``image_token_id`` (or
+    ``image_token_index``) — the canonical config-key signal varies
+    across HF versions and model families. Detection must catch
+    these too."""
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _ImageTokenMarkerModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(10, 4)
+            self.config = SimpleNamespace(image_token_id=32000)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def forward(self, **kwargs):
+            raise AssertionError("probe reached forward() — VLM check missed")
+
+    fake_wrapper = SimpleNamespace(
+        _model=_ImageTokenMarkerModel(),
+        _interleaver=SimpleNamespace(worker_context=None),
+    )
+    server = VanillaBatchServer.__new__(VanillaBatchServer)
+    server.model = fake_wrapper
+    server.worker_context = None
+    server._probed = False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        server._probe_cache_compatibility()
+    assert "_ImageTokenMarkerModel" in str(exc_info.value)
+
+
+def test_probe_rejects_vlm_with_vision_tower_attr():
+    """Older LLaVA variants attach ``vision_tower`` directly to the
+    model rather than nesting it in config. Detection must catch
+    this case too."""
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _OldLLaVAStyle(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(10, 4)
+            self.vision_tower = torch.nn.Linear(4, 4)  # not a real tower
+            self.config = SimpleNamespace()  # no vision_config
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def forward(self, **kwargs):
+            raise AssertionError("probe reached forward() — VLM check missed")
+
+    fake_wrapper = SimpleNamespace(
+        _model=_OldLLaVAStyle(),
+        _interleaver=SimpleNamespace(worker_context=None),
+    )
+    server = VanillaBatchServer.__new__(VanillaBatchServer)
+    server.model = fake_wrapper
+    server.worker_context = None
+    server._probed = False
+
+    with pytest.raises(RuntimeError):
+        server._probe_cache_compatibility()
+
+
+def test_vlm_detection_does_not_false_positive_on_plain_decoder_only():
+    """Plain decoder-only LMs (no vision config, no image token, no
+    vision tower) must NOT be flagged as VLMs. Pin this so a future
+    detection-signal addition doesn't accidentally widen the net to
+    non-multimodal models.
+    """
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _PlainDecoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=128, num_hidden_layers=4)
+
+    assert VanillaBatchServer._is_vision_language_model(_PlainDecoder()) is False
+
+
+@pytest.mark.parametrize("attr_path,attr_value", [
+    ("config.vision_config", SimpleNamespace(hidden_size=1024)),
+    ("config.image_token_id", 32000),
+    ("config.image_token_index", 32000),
+])
+def test_vlm_detection_isolated_signals(attr_path, attr_value):
+    """Each detection signal in isolation must fire. Parametrized so
+    a future signal addition gets the same shape of test for free.
+    Module-level attributes (vision_tower / vision_model) are covered
+    by the dedicated test above since they require nn.Module shapes.
+    """
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    parts = attr_path.split(".")
+    if parts[0] == "config":
+        config = SimpleNamespace()
+        setattr(config, parts[1], attr_value)
+        model = SimpleNamespace(config=config)
+    else:
+        raise AssertionError(f"unhandled attr_path in test: {attr_path}")
+
+    assert VanillaBatchServer._is_vision_language_model(model) is True
+
+
 def test_probe_runs_once_across_stop_start_cycles():
     """``_probed`` flag avoids re-probing on stop/restart. Probing is
     cheap (1-token forward) but pointless to repeat — same model.

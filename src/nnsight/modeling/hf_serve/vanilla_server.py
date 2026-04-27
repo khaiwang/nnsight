@@ -268,11 +268,19 @@ class VanillaBatchServer:
                 f"every request (see _activate_request) AND reads it "
                 f"back from ``outputs.past_key_values`` after each "
                 f"forward to split caches per-request (see "
-                f"_split_cache). Models with non-standard cache "
-                f"layouts (Mamba/RWKV via LinearAttentionLayer; "
-                f"T5/BART via EncoderDecoderCache; compile-targeted "
-                f"models via StaticCache) are not supported on this "
-                f"path.\n"
+                f"_split_cache). It also does not propagate "
+                f"multimodal kwargs (pixel_values, image_grid_thw, "
+                f"audio inputs, etc.) through batch construction.\n"
+                f"\n"
+                f"Unsupported architectures:\n"
+                f"  - Vision-language models (LLaVA family, Qwen2-VL, "
+                f"InternVL, Idefics, PaliGemma, BLIP-2, Phi-Vision, …): "
+                f"images would be silently dropped from requests.\n"
+                f"  - Mamba / RWKV (LinearAttentionLayer): different "
+                f"cache schema entirely.\n"
+                f"  - T5 / BART / mBART (EncoderDecoderCache): two "
+                f"sub-caches plus a separate encoder pass.\n"
+                f"  - Compile-targeted setups (StaticCache).\n"
                 f"\n"
                 f"Alternatives:\n"
                 f"  - HF paged path (NNsightCBManager): if the model "
@@ -280,12 +288,34 @@ class VanillaBatchServer:
                 f"  - vLLM serve: if the model has a paged-aware vLLM "
                 f"implementation.\n"
                 f"  - Local ``with model.generate(...)`` workflow "
-                f"(no serve): works for any model HF supports, no "
-                f"continuous batching."
+                f"(no serve): works for any model HF supports — "
+                f"including VLMs and SSMs — no continuous batching."
             )
             if cause is not None:
                 raise err from cause
             raise err
+
+        # VLM detection BEFORE the forward: vision-language models
+        # typically use a DynamicCache-using text decoder, so the
+        # input-acceptance + roundtrip checks below would pass and
+        # let the server start. But vanilla's batch construction
+        # doesn't carry pixel_values / image_grid_thw / etc., so
+        # real image-bearing requests would be silently text-only —
+        # coherent-looking generations that ignored the image. That
+        # silent-corruption mode is worse than rejecting at startup.
+        # Detect via cheap config inspection and refuse before the
+        # forward so the operator's signal is unambiguous.
+        if self._is_vision_language_model(hf_model):
+            _fail(
+                "Probe error: detected vision-language model "
+                "(multimodal). The text decoder may be DynamicCache-"
+                "compatible, but VanillaBatchServer's batch "
+                "construction does not propagate pixel_values, "
+                "image_grid_thw, or other multimodal kwargs to the "
+                "model forward. Real image-bearing requests would be "
+                "silently text-only (model would generate from text "
+                "alone), which is silent corruption."
+            )
 
         try:
             with torch.no_grad():
@@ -315,6 +345,44 @@ class VanillaBatchServer:
                 f"(expected ``DynamicCache``). The model likely uses a "
                 f"different cache class internally and ignored the kwarg."
             )
+
+    @staticmethod
+    def _is_vision_language_model(hf_model: Any) -> bool:
+        """Heuristic detection for vision-language / multimodal models.
+
+        Returns True if the model appears to be multimodal. Used by
+        ``_probe_cache_compatibility`` to fail closed before the
+        forward — even if the text decoder is ``DynamicCache``-
+        compatible (and the probe would otherwise pass), vanilla's
+        batch construction doesn't propagate multimodal kwargs, so
+        image-bearing requests would silently corrupt.
+
+        Detection signals (any one positive triggers rejection):
+
+        - ``config.vision_config``: the canonical signal across most
+          modern VLMs (LLaVA family, Qwen2-VL, InternVL, Idefics,
+          PaliGemma, BLIP-2, Phi-3-Vision, DeepSeek-VL2, …).
+        - ``config.image_token_id`` / ``config.image_token_index``:
+          some configs only carry the image-token marker.
+        - ``vision_tower`` / ``vision_model`` attribute on the model
+          itself: older LLaVA variants put the tower on the model.
+
+        The check is intentionally permissive (false positives are
+        cheap — operator routes to the generate fallback, which is
+        correct anyway). False negatives would silently corrupt, so
+        the bias is toward over-rejection.
+        """
+        config = getattr(hf_model, "config", None)
+        if config is not None:
+            if hasattr(config, "vision_config"):
+                return True
+            if hasattr(config, "image_token_id") or hasattr(
+                config, "image_token_index"
+            ):
+                return True
+        if hasattr(hf_model, "vision_tower") or hasattr(hf_model, "vision_model"):
+            return True
+        return False
 
     def stop(self, timeout: float = 5.0):
         self._stop.set()
