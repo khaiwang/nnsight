@@ -120,7 +120,7 @@ async def generate(request: Request):
                    "ensured dispatch before accepting requests.",
         )
 
-    # NOTE: The compile block below (Globals.enter → _setup_interleaver →
+    # NOTE: The compile block below (Globals.enter → _run_user_fn →
     # _serialize_mediators → clear → Globals.exit) must remain
     # synchronous. Tracers are per-request (fresh from
     # ``RequestModel.deserialize``), so two concurrent handlers don't
@@ -134,14 +134,15 @@ async def generate(request: Request):
         Globals.enter()
 
         # Set up mediators from the compiled intervention function.
-        # init_interleaver=False: the vLLM worker runs on a separate
-        # thread / process and owns ``model._interleaver`` state via
-        # ``process_new_reqs_serialized`` → ``_start_mediator_now``.
-        # Calling ``initialize`` here would reset ``interleaver.current``
-        # to ``None`` and race with a concurrent ``Mediator.start()``.
-        # ``Interleaver.initialize`` now asserts this invariant in code,
-        # so a future handler that forgets the flag fails loudly.
-        args, kwargs = tracer._setup_interleaver(fn, init_interleaver=False)
+        # We deliberately do NOT call ``_init_shared_interleaver()``: the
+        # vLLM worker runs on a separate thread / process and owns
+        # ``model._interleaver`` state via ``process_new_reqs_serialized``
+        # → ``_start_mediator_now``. Calling ``initialize`` here would
+        # reset ``interleaver.current`` to ``None`` and race with a
+        # concurrent ``Mediator.start()``. ``Interleaver.initialize`` now
+        # asserts this invariant in code, so a future handler that forgets
+        # fails loudly.
+        args, kwargs = tracer._run_user_fn(fn)
 
         # Serialize mediators into SamplingParams.extra_args.
         # Pass tracer.mediators explicitly because we skipped initialize()

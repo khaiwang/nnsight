@@ -780,8 +780,15 @@ class TestEndToEndTrace:
                 interventions = Backend.__call__(self_inner, tracer)
                 try:
                     Globals.enter()
-                    _args, kwargs = tracer._setup_interleaver(interventions)
-                    entries = self_inner.server.build_entries(kwargs)
+                    _args, kwargs = tracer._run_user_fn(interventions)
+                    # Restore interleaver state for the bg thread. Production
+                    # handlers skip this because the bg worker manages its own
+                    # state, but test fixtures share ``model._interleaver``
+                    # across tests — without a re-init, leftover state from a
+                    # prior trace (e.g. ``batcher=None`` after a hung mediator)
+                    # crashes ``_step`` in the bg thread.
+                    tracer._init_shared_interleaver()
+                    entries = self_inner.server.build_entries(kwargs, mediators=tracer.mediators)
                     tracer.mediators.clear()
                     pending = [
                         (e, self_inner.server.submit(e)) for e in entries
@@ -904,8 +911,15 @@ class TestErrorIsolation:
                 interventions = Backend.__call__(self_inner, tracer)
                 try:
                     Globals.enter()
-                    _args, kwargs = tracer._setup_interleaver(interventions)
-                    entries = self_inner.server.build_entries(kwargs)
+                    _args, kwargs = tracer._run_user_fn(interventions)
+                    # Restore interleaver state for the bg thread. Production
+                    # handlers skip this because the bg worker manages its own
+                    # state, but test fixtures share ``model._interleaver``
+                    # across tests — without a re-init, leftover state from a
+                    # prior trace (e.g. ``batcher=None`` after a hung mediator)
+                    # crashes ``_step`` in the bg thread.
+                    tracer._init_shared_interleaver()
+                    entries = self_inner.server.build_entries(kwargs, mediators=tracer.mediators)
                     tracer.mediators.clear()
                     pending = [
                         (e, self_inner.server.submit(e)) for e in entries
@@ -1005,8 +1019,12 @@ class TestErrorIsolation:
                     interventions = Backend.__call__(self_inner, tracer)
                     try:
                         Globals.enter()
-                        _args, kwargs = tracer._setup_interleaver(interventions)
-                        entries = server.build_entries(kwargs)
+                        _args, kwargs = tracer._run_user_fn(interventions)
+                        # See note in _make_server_backend about why tests
+                        # call _init_shared_interleaver while production
+                        # handlers don't.
+                        tracer._init_shared_interleaver()
+                        entries = server.build_entries(kwargs, mediators=tracer.mediators)
                         tracer.mediators.clear()
                         pending = [(e, server.submit(e)) for e in entries]
                     finally:
@@ -1117,8 +1135,15 @@ class TestMultiGPUCache:
                 interventions = Backend.__call__(self_inner, tracer)
                 try:
                     Globals.enter()
-                    _args, kwargs = tracer._setup_interleaver(interventions)
-                    entries = self_inner.server.build_entries(kwargs)
+                    _args, kwargs = tracer._run_user_fn(interventions)
+                    # Restore interleaver state for the bg thread. Production
+                    # handlers skip this because the bg worker manages its own
+                    # state, but test fixtures share ``model._interleaver``
+                    # across tests — without a re-init, leftover state from a
+                    # prior trace (e.g. ``batcher=None`` after a hung mediator)
+                    # crashes ``_step`` in the bg thread.
+                    tracer._init_shared_interleaver()
+                    entries = self_inner.server.build_entries(kwargs, mediators=tracer.mediators)
                     tracer.mediators.clear()
                     pending = [
                         (e, self_inner.server.submit(e)) for e in entries
@@ -1272,8 +1297,15 @@ class TestWorkerContext:
                 interventions = Backend.__call__(self_inner, tracer)
                 try:
                     Globals.enter()
-                    _args, kwargs = tracer._setup_interleaver(interventions)
-                    entries = self_inner.server.build_entries(kwargs)
+                    _args, kwargs = tracer._run_user_fn(interventions)
+                    # Restore interleaver state for the bg thread. Production
+                    # handlers skip this because the bg worker manages its own
+                    # state, but test fixtures share ``model._interleaver``
+                    # across tests — without a re-init, leftover state from a
+                    # prior trace (e.g. ``batcher=None`` after a hung mediator)
+                    # crashes ``_step`` in the bg thread.
+                    tracer._init_shared_interleaver()
+                    entries = self_inner.server.build_entries(kwargs, mediators=tracer.mediators)
                     tracer.mediators.clear()
                     pending = [
                         (e, self_inner.server.submit(e)) for e in entries

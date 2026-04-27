@@ -136,15 +136,6 @@ def baseline_model():
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_serve_backend(client_model, url):
-    """Explicit LocalServeBackend — `serve=` kwarg isn't yet wired on
-    `LanguageModel.trace` (only on `VLLM.trace`), so we construct the
-    client backend directly.
-    """
-    from nnsight.intervention.backends.local_serve import LocalServeBackend
-    return LocalServeBackend(client_model, host=url, blocking=True)
-
-
 SERVER_MAX_NEW_TOKENS = 20  # server's default; baseline matches this for timing
 
 
@@ -156,8 +147,7 @@ def _submit_via_serve(client_model, prompt, url):
     activations on the first (prefill) forward — later decode steps
     run without user code.
     """
-    backend = _make_serve_backend(client_model, url)
-    with client_model.trace(prompt, backend=backend):
+    with client_model.trace(prompt, serve=url):
         logits = client_model.lm_head.output.save()
     return logits
 

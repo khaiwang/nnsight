@@ -113,16 +113,17 @@ async def generate(request: Request):
     tracer = request_model.tracer
 
     # --- Sync-atomic compile + extract + submit ---
-    # No `await` between _setup_interleaver and submit_async, so two
-    # concurrent handlers cannot race with each other on the compile step.
-    # `init_interleaver=False` prevents racing with the background
-    # generation thread: `Interleaver.initialize()` would reset
-    # `interleaver.current=None` mid-`Mediator.start()`, causing a worker
-    # to read None at its first `.output` access and crash the whole
-    # in-flight batch. See commit introducing the flag.
+    # No `await` between _run_user_fn and submit_async, so two concurrent
+    # handlers cannot race with each other on the compile step. We
+    # deliberately do NOT call ``_init_shared_interleaver()``: the
+    # background generation thread owns ``model._interleaver``, and
+    # calling ``Interleaver.initialize`` here would reset
+    # ``interleaver.current=None`` mid-``Mediator.start()``, causing a
+    # worker to read None at its first ``.output`` access and crash the
+    # whole in-flight batch.
     try:
         Globals.enter()
-        _args, kwargs = tracer._setup_interleaver(fn, init_interleaver=False)
+        _args, kwargs = tracer._run_user_fn(fn)
         entries = _server.build_entries(kwargs, mediators=tracer.mediators)
         tracer.mediators.clear()
         futures = [_server.submit_async(req) for req in entries]

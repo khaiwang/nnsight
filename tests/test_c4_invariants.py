@@ -9,9 +9,9 @@ Two invariants are promoted to asserted / locked behavior:
 
 2. ``Interleaver.initialize()`` refuses to reset state while an
    interleaving session is active. The prior bg-vs-handler race
-   (fixed by commit 0bd5b80 via ``init_interleaver=False``) is now
-   caught in code rather than relying on every future handler
-   remembering the flag.
+   (fixed by commit 0bd5b80 — handlers now skip
+   ``_init_shared_interleaver()``) is caught in code rather than
+   relying on every future handler remembering to skip it.
 """
 
 from __future__ import annotations
@@ -125,9 +125,10 @@ class TestInitializeInvariant:
     """Interleaver.initialize() must refuse to reset state mid-interleaving."""
 
     def test_initialize_during_interleaving_raises(self):
-        """Pre-fix: a handler that forgot ``init_interleaver=False``
-        would call ``Interleaver.initialize()`` while the bg vLLM
-        worker was mid-``Mediator.start()``, silently racing on
+        """Pre-fix: a handler that forgot to skip
+        ``_init_shared_interleaver()`` would call
+        ``Interleaver.initialize()`` while the bg vLLM worker was mid-
+        ``Mediator.start()``, silently racing on
         ``interleaver.current``. Post-fix: fails loudly.
         """
         from nnsight.intervention.interleaver import Interleaver

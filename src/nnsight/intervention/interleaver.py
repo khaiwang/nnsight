@@ -196,18 +196,18 @@ class Interleaver:
         # race: a background worker's ``Mediator.start()`` relies on
         # ``current = self`` staying stable between ``worker.start()``
         # and the worker's first ``.output`` access. This was the bug
-        # fixed by commit 0bd5b80 — HTTP handlers avoided it by passing
-        # ``init_interleaver=False``, but nothing enforced it in code.
-        # Fail loudly instead so a future handler that forgets the flag
-        # doesn't silently reintroduce intermittent races under load.
+        # fixed by commit 0bd5b80 — HTTP handlers avoided it by skipping
+        # the init step, but nothing enforced it in code. Fail loudly
+        # instead so a future handler that forgets doesn't silently
+        # reintroduce intermittent races under load.
         if self.interleaving:
             raise RuntimeError(
                 "Cannot Interleaver.initialize() while interleaving is "
                 "active. Handler paths that share model._interleaver with "
                 "a background execution thread must call "
-                "tracer._setup_interleaver(fn, init_interleaver=False) and "
-                "read mediators from tracer.mediators directly. See "
-                "tracing/tracer.py::_setup_interleaver for the contract."
+                "tracer._run_user_fn(fn) WITHOUT tracer._init_shared_interleaver() "
+                "and read mediators from tracer.mediators directly. See "
+                "tracing/tracer.py::_init_shared_interleaver for the contract."
             )
 
         self.mediators: List[Mediator] = mediators

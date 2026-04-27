@@ -165,8 +165,11 @@ class TestStateCleanupAfterFailure:
                 interventions = Backend.__call__(self_inner, tracer)
                 try:
                     Globals.enter()
-                    _args, kwargs = tracer._setup_interleaver(interventions)
-                    entries = self_inner.server.build_entries(kwargs)
+                    _args, kwargs = tracer._run_user_fn(interventions)
+                    # Test simulator: restore interleaver state for bg thread
+                    # since the model fixture is shared across tests.
+                    tracer._init_shared_interleaver()
+                    entries = self_inner.server.build_entries(kwargs, mediators=tracer.mediators)
                     tracer.mediators.clear()
                     pending = [
                         (e, self_inner.server.submit(e)) for e in entries

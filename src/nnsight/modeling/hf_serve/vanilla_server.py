@@ -410,12 +410,12 @@ class VanillaBatchServer:
 
         Args:
             mediators: Explicit mediator list. The HTTP handler passes
-                ``tracer.mediators`` because it calls
-                ``_setup_interleaver(init_interleaver=False)`` to avoid
-                racing with the bg thread on ``model._interleaver``;
-                that path cannot rely on ``model._interleaver.mediators``
-                being current. When ``None``, falls back to the shared
-                interleaver's list (for callers that own it exclusively).
+                ``tracer.mediators`` because it calls ``_run_user_fn``
+                without ``_init_shared_interleaver`` to avoid racing with
+                the bg thread on ``model._interleaver``; that path cannot
+                rely on ``model._interleaver.mediators`` being current.
+                When ``None``, falls back to the shared interleaver's list
+                (for callers that own it exclusively).
         """
         input_ids = batched_kwargs.get("input_ids")
         attention_mask = batched_kwargs.get("attention_mask")

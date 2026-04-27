@@ -110,7 +110,12 @@ class LocalServeBackend(Backend):
             # Store the raw future on the tracer. The caller's
             # ``tracer.collect()`` is responsible for awaiting it,
             # pushing saves, and calling ``surface_server_errors``.
-            # See ``tracing/tracer.py::collect``.
+            # See ``modeling/mixins/serve_tracer.py::ServeInterleavingTracer.collect``.
+            # Only ``ServeInterleavingTracer`` declares ``_serve_future`` as
+            # a typed slot; assignment on any other tracer is supported as
+            # a fallback (Python allows it) but those tracers won't expose
+            # ``.collect()`` — pass ``serve=`` on ``trace()`` to get the
+            # typed subclass.
             tracer._serve_future = future
 
     def _send(self, data: bytes, compress: bool) -> tuple[Dict[str, Any], list]:
