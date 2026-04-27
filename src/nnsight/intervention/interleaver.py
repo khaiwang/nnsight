@@ -1383,3 +1383,15 @@ class Mediator:
         self._deferred_traceback: Optional[str] = None
         self._deferred_is_control_flow: bool = False
         self.cross_invoker = None
+
+        # ``_trace_saves`` is per-server-trace state — set by
+        # ``NNsightRequestHelper._register_mediator`` on the batched
+        # server paths from each trace's canonical_globals. It's not
+        # round-tripped through pickle (server reconstructs it
+        # post-deserialize). Default to None so a freshly-unpickled
+        # mediator matches a freshly-constructed one — matters for
+        # the single-shot path (e.g. NDIF's generate fallback) that
+        # bypasses ``_register_mediator`` entirely; without this
+        # default, ``Interleaver.__enter__`` reads
+        # ``mediator._trace_saves`` and AttributeErrors out.
+        self._trace_saves: Optional[set] = None
