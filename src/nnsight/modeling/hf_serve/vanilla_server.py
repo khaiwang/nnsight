@@ -256,27 +256,23 @@ class VanillaBatchServer:
         device = embed.weight.device
         input_ids = torch.tensor([[0]], dtype=torch.long, device=device)
         attention_mask = torch.ones((1, 1), dtype=torch.long, device=device)
-        try:
-            with torch.no_grad():
-                hf_model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    past_key_values=DynamicCache(),
-                    use_cache=True,
-                )
-        except Exception as e:
-            raise RuntimeError(
+
+        def _fail(reason: str, cause: Optional[BaseException] = None) -> "RuntimeError":
+            err = RuntimeError(
                 f"VanillaBatchServer is incompatible with this model.\n"
                 f"\n"
                 f"  Model class: {type(hf_model).__name__}\n"
-                f"  Probe error: {type(e).__name__}: {e}\n"
+                f"  {reason}\n"
                 f"\n"
                 f"VanillaBatchServer hardcodes ``DynamicCache`` for "
-                f"every request (see _activate_request). Models with "
-                f"non-standard cache layouts (Mamba/RWKV via "
-                f"LinearAttentionLayer; T5/BART via EncoderDecoderCache; "
-                f"compile-targeted models via StaticCache) are not "
-                f"supported on this path.\n"
+                f"every request (see _activate_request) AND reads it "
+                f"back from ``outputs.past_key_values`` after each "
+                f"forward to split caches per-request (see "
+                f"_split_cache). Models with non-standard cache "
+                f"layouts (Mamba/RWKV via LinearAttentionLayer; "
+                f"T5/BART via EncoderDecoderCache; compile-targeted "
+                f"models via StaticCache) are not supported on this "
+                f"path.\n"
                 f"\n"
                 f"Alternatives:\n"
                 f"  - HF paged path (NNsightCBManager): if the model "
@@ -286,7 +282,39 @@ class VanillaBatchServer:
                 f"  - Local ``with model.generate(...)`` workflow "
                 f"(no serve): works for any model HF supports, no "
                 f"continuous batching."
-            ) from e
+            )
+            if cause is not None:
+                raise err from cause
+            raise err
+
+        try:
+            with torch.no_grad():
+                outputs = hf_model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    past_key_values=DynamicCache(),
+                    use_cache=True,
+                )
+        except Exception as e:
+            _fail(f"Probe error: {type(e).__name__}: {e}", cause=e)
+
+        # Round-trip check: the model must accept ``DynamicCache`` AND
+        # return one on ``outputs.past_key_values``. Mamba and similar
+        # SSM-based architectures accept the kwarg silently (the
+        # forward signature permits it) but produce their own cache
+        # type on the output (``MambaCausalLMOutput.past_key_values``
+        # is ``MambaCache``, not ``DynamicCache``). ``_split_cache``
+        # would then crash with ``AttributeError`` on layer access.
+        # Catch the divergence here.
+        returned = getattr(outputs, "past_key_values", None)
+        if not isinstance(returned, DynamicCache):
+            _fail(
+                f"Probe error: model accepted ``past_key_values=DynamicCache()`` "
+                f"but returned ``outputs.past_key_values`` of type "
+                f"{type(returned).__name__} "
+                f"(expected ``DynamicCache``). The model likely uses a "
+                f"different cache class internally and ignored the kwarg."
+            )
 
     def stop(self, timeout: float = 5.0):
         self._stop.set()

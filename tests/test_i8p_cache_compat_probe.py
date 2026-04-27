@@ -116,6 +116,114 @@ def test_probe_raises_with_clear_message_when_model_rejects_dynamic_cache():
     assert isinstance(exc_info.value.__cause__, TypeError)
 
 
+def test_probe_catches_silent_cache_type_mismatch_on_output():
+    """A model whose forward ACCEPTS ``DynamicCache`` (because the
+    kwarg is in the signature) but RETURNS a different cache class on
+    ``outputs.past_key_values`` must be caught.
+
+    This is Mamba's actual failure mode: ``MambaForCausalLM.forward``
+    accepts ``past_key_values=DynamicCache()`` without complaint
+    (it's permitted by the signature) but ignores it internally and
+    returns a ``MambaCache`` instead. ``_split_cache`` would then
+    crash later with an opaque error far from the actual cause.
+    The probe's input-acceptance check alone wouldn't catch this —
+    the round-trip check is what does.
+    """
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _SilentlyIgnoresKwarg(torch.nn.Module):
+        """Stand-in for Mamba: accepts past_key_values silently,
+        returns no DynamicCache on the output."""
+
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(10, 4)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def forward(self, **kwargs):
+            # Returns an object with logits and a NON-DynamicCache
+            # for past_key_values (mimicking MambaCausalLMOutput).
+            from types import SimpleNamespace
+
+            class _NotADynamicCache:
+                pass
+
+            return SimpleNamespace(
+                logits=torch.zeros(1, 1, 10),
+                past_key_values=_NotADynamicCache(),
+            )
+
+    fake_model = _SilentlyIgnoresKwarg()
+    fake_wrapper = SimpleNamespace(
+        _model=fake_model,
+        _interleaver=SimpleNamespace(worker_context=None),
+    )
+
+    server = VanillaBatchServer.__new__(VanillaBatchServer)
+    server.model = fake_wrapper
+    server.worker_context = None
+    server._probed = False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        server._probe_cache_compatibility()
+
+    msg = str(exc_info.value)
+
+    # Must name the model class.
+    assert "_SilentlyIgnoresKwarg" in msg
+    # Must surface the type mismatch — not just "probe failed."
+    assert "_NotADynamicCache" in msg
+    assert "DynamicCache" in msg
+    # Must point at the alternatives.
+    assert "model.generate" in msg
+    # No __cause__ for this branch — the model didn't raise; we did
+    # after observing the bad return type.
+    assert exc_info.value.__cause__ is None
+
+
+def test_probe_accepts_none_past_key_values_as_failure():
+    """Edge case: some custom architectures return outputs with
+    ``past_key_values=None`` (the kwarg was accepted but ignored,
+    no replacement was produced). Same failure shape as above —
+    the probe must reject because ``_split_cache`` can't operate
+    on ``None``.
+    """
+    from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+
+    class _ReturnsNonePKV(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(10, 4)
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def forward(self, **kwargs):
+            from types import SimpleNamespace
+            return SimpleNamespace(
+                logits=torch.zeros(1, 1, 10),
+                past_key_values=None,
+            )
+
+    fake_wrapper = SimpleNamespace(
+        _model=_ReturnsNonePKV(),
+        _interleaver=SimpleNamespace(worker_context=None),
+    )
+    server = VanillaBatchServer.__new__(VanillaBatchServer)
+    server.model = fake_wrapper
+    server.worker_context = None
+    server._probed = False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        server._probe_cache_compatibility()
+
+    msg = str(exc_info.value)
+    assert "NoneType" in msg
+    assert "DynamicCache" in msg
+
+
 def test_probe_runs_once_across_stop_start_cycles():
     """``_probed`` flag avoids re-probing on stop/restart. Probing is
     cheap (1-token forward) but pointless to repeat — same model.

@@ -68,11 +68,24 @@ extending it.
 ## What nnsight does now (server-startup probe)
 
 `VanillaBatchServer.start()` runs a 1-token `DynamicCache()` forward on
-the wrapped model before launching the bg generation thread. On failure,
-it raises `RuntimeError` whose message includes:
+the wrapped model before launching the bg generation thread. The probe
+checks two things:
+
+1. **Input acceptance** — the model's forward doesn't reject
+   `past_key_values=DynamicCache()` with a TypeError or AttributeError.
+2. **Output round-trip** — `outputs.past_key_values` from the forward
+   is a `DynamicCache` instance. Mamba and similar SSM-based
+   architectures accept the kwarg silently (the signature permits it)
+   but return their own cache class on the output (`MambaCausalLMOutput`
+   carries `MambaCache`, not `DynamicCache`); without the round-trip
+   check, `_split_cache` would crash later with an opaque error far
+   from the actual cause.
+
+On failure, the probe raises `RuntimeError` whose message includes:
 
 - the actual HF model class
-- the underlying probe error (`type(e).__name__: e`)
+- the specific failure mode (input rejected with `type(e).__name__: e`,
+  or "model returned `<wrong_class>` on outputs.past_key_values")
 - alternative paths (HF paged via `NNsightCBManager`, vLLM serve, local
   `model.generate()` workflow) — these alternatives are listed for
   nnsight users running locally; **NDIF only uses two of them: vanilla
