@@ -3,8 +3,8 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from ...intervention.backends.base import Backend
-from ...intervention.tracing.globals import Globals
 from ...intervention.tracing.util import wrap_exception
+from .execute import _compile_invokes
 
 if TYPE_CHECKING:
     from .vllm import VLLM
@@ -33,40 +33,29 @@ class AsyncVLLMBackend(Backend):
     def _compile_and_execute(self, tracer):
         """Compile traced code, set up mediators, and serialize them.
 
-        Uses ``tracer._run_user_fn()`` directly instead of going through
-        ``tracer.execute()`` / ``model.interleave()``, since the async path
-        only needs to serialize mediators — not run the model.
+        Local-trace path: dispatches the engine if needed, then delegates
+        the compile block to :func:`_compile_invokes` (shared with the
+        serve handler's ``execute_request``). Auto-dispatch is safe here
+        because this runs on the user's call thread, not a request
+        boundary — there is no TOCTOU hazard the way there is in the
+        FastAPI handler.
         """
         fn = Backend.__call__(self, tracer)
 
+        if not self.model.dispatched:
+            self.model.dispatch()
+
         try:
-            Globals.enter()
-
-            # We deliberately do NOT call ``_init_shared_interleaver()``:
-            # vLLM async workers mutate ``model._interleaver`` on another
-            # thread. Calling ``Interleaver.initialize`` here would reset
-            # ``interleaver.current`` to ``None`` and race with a concurrent
-            # ``Mediator.start()`` on the worker thread.
-            args, kwargs = tracer._run_user_fn(fn)
-
-            if not self.model.dispatched:
-                self.model.dispatch()
-
-            # Serialize mediators into sampling params. Pass tracer.mediators
-            # explicitly because we skipped initialize() above.
-            prompts, params, lora_requests = self.model._serialize_mediators(
-                *args, mediators=tracer.mediators, **kwargs
+            prompts, params, lora_requests, kwargs = _compile_invokes(
+                self.model, tracer, fn,
             )
-            self._prompts = prompts
-            self._params = params
-            self._lora_requests = lora_requests
-            self._kwargs = kwargs
-
-            tracer.mediators.clear()
         except Exception as e:
             raise wrap_exception(e, tracer.info) from None
-        finally:
-            Globals.exit()
+
+        self._prompts = prompts
+        self._params = params
+        self._lora_requests = lora_requests
+        self._kwargs = kwargs
 
     def __call__(self, tracer=None):
         if tracer is not None:

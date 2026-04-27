@@ -15,19 +15,21 @@ Design choices:
 
 from __future__ import annotations
 
-import asyncio
 import io
 import logging
-import pickle
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from ....intervention.backends.base import Backend
-from ....intervention.tracing.globals import Globals
 from ....schema.request import RequestModel
+from ..exceptions import (
+    EngineNotDispatchedError,
+    GenerationError,
+    TraceCompilationError,
+)
+from ..execute import execute_request
 
 if TYPE_CHECKING:
     from ..vllm import VLLM
@@ -100,19 +102,13 @@ async def generate(request: Request):
             detail=log_invalid_payload(logger, request_id, e),
         )
 
-    fn = request_model.interventions
-    tracer = request_model.tracer
-
-    # Engine must be dispatched before we can compile a trace against it.
-    # The CLI asserts this at startup (``cli.py``), so hitting this branch
-    # at handler entry indicates an inconsistent server state — return
-    # 503 rather than silently calling ``dispatch()`` from an HTTP handler.
-    # The prior defensive dispatch was a TOCTOU hazard: two concurrent
-    # first-requests could both see ``dispatched=False`` and race into
-    # ``dispatch()``, leaving the Envoy tree in whichever order the last
-    # ``_update`` happened to finish. ``MetaMixin.dispatch`` now has its
-    # own idempotency lock so that race is closed at the source as well,
-    # but the right place to gate engine readiness is still at startup.
+    # Engine readiness check is duplicated against ``execute_request``'s
+    # own ``EngineNotDispatchedError`` raise (defense-in-depth): the CLI
+    # asserts dispatch at startup, so hitting this branch indicates an
+    # inconsistent server state. Auto-dispatch from an HTTP handler is
+    # a TOCTOU hazard (two concurrent first-requests can both observe
+    # ``dispatched=False`` and race into ``dispatch()``), so we 503
+    # rather than silently dispatching.
     if not _model.dispatched:
         raise HTTPException(
             status_code=503,
@@ -120,129 +116,28 @@ async def generate(request: Request):
                    "ensured dispatch before accepting requests.",
         )
 
-    # NOTE: The compile block below (Globals.enter → _run_user_fn →
-    # _serialize_mediators → clear → Globals.exit) must remain
-    # synchronous. Tracers are per-request (fresh from
-    # ``RequestModel.deserialize``), so two concurrent handlers don't
-    # corrupt each other's tracer state — but ``Globals.cache`` is
-    # process-wide. Under asyncio's single-loop scheduling the block is
-    # atomic today because there's no ``await`` inside it. Adding an
-    # ``await`` here (without also adding an ``asyncio.Lock``) would
-    # open a check-while-mutating window on the shared cache. Extract
-    # any async work outside this block.
     try:
-        Globals.enter()
-
-        # Set up mediators from the compiled intervention function.
-        # We deliberately do NOT call ``_init_shared_interleaver()``: the
-        # vLLM worker runs on a separate thread / process and owns
-        # ``model._interleaver`` state via ``process_new_reqs_serialized``
-        # → ``_start_mediator_now``. Calling ``initialize`` here would
-        # reset ``interleaver.current`` to ``None`` and race with a
-        # concurrent ``Mediator.start()``. ``Interleaver.initialize`` now
-        # asserts this invariant in code, so a future handler that forgets
-        # fails loudly.
-        args, kwargs = tracer._run_user_fn(fn)
-
-        # Serialize mediators into SamplingParams.extra_args.
-        # Pass tracer.mediators explicitly because we skipped initialize()
-        # above, so self._interleaver.mediators is stale from prior traffic.
-        prompts, params, lora_requests = _model._serialize_mediators(
-            *args, mediators=tracer.mediators, **kwargs
-        )
-
-        tracer.mediators.clear()
-    except Exception as e:
-        logger.exception("Failed to compile trace")
-        raise HTTPException(status_code=400, detail=f"Trace compilation failed: {e}")
-    finally:
-        Globals.exit()
-
-    # Submit all invokes concurrently and collect saves.
-    engine = _model.vllm_entrypoint
-    all_saves = {}
-    generation_outputs = []
-
-    async def run_invoke(prompt, param, lora_request):
-        request_id = str(uuid.uuid4())
-        last_output = None
-
-        async for output in engine.generate(
-            prompt, param, request_id, lora_request=lora_request
-        ):
-            last_output = output
-
-        # Collect saves from workers.
-        finished = [request_id]
-        results = await engine.collective_rpc(
-            "collect_nnsight",
-            args=([request_id], finished),
-        )
-        saves = {}
-        for r in results:
-            if r is not None:
-                saves.update(pickle.loads(r))
-
-        gen_output = {}
-        if last_output is not None:
-            out = last_output.outputs[0] if last_output.outputs else None
-            gen_output = {
-                "text": out.text if out else "",
-                "token_ids": list(out.token_ids) if out else [],
-            }
-
-        return saves, gen_output
-
-    tasks = []
-    for i, (prompt, param) in enumerate(zip(prompts, params)):
-        lora_req = lora_requests[i] if lora_requests else None
-        tasks.append(run_invoke(prompt, param, lora_req))
-
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    # Typed envelope: ``errors`` are carried as a sibling list so the
-    # client can re-raise at the trace boundary without rifling through
-    # the saves dict. ``__nnsight_exceptions__`` (populated by
-    # ``collect_nnsight``) is a single reserved key per-result holding a
-    # ``{req_id: DeferredError}`` mapping — we pop it out here before
-    # merging the real saves.
-    errors = []
-    for result in results:
-        if isinstance(result, Exception):
-            logger.exception("Generation failed", exc_info=result)
-            raise HTTPException(
-                status_code=500, detail=f"Generation failed: {result}"
-            )
-        saves, gen_output = result
-        nnsight_exceptions = saves.pop("__nnsight_exceptions__", None) if saves else None
-        if nnsight_exceptions:
-            # ``nnsight_exceptions`` is {req_id: DeferredError}. Flatten to a list.
-            for req_id, entry in nnsight_exceptions.items():
-                if not isinstance(entry, dict):
-                    # Defensive: legacy {type, message} shape → upgrade.
-                    entry = {
-                        "type_name": entry.get("type", "Exception") if isinstance(entry, dict) else "Exception",
-                        "message": entry.get("message", "") if isinstance(entry, dict) else str(entry),
-                        "traceback": "",
-                        "is_control_flow": False,
-                    }
-                entry.setdefault("req_id", req_id)
-                errors.append(entry)
-        all_saves.update(saves)
-        generation_outputs.append(gen_output)
+        result = await execute_request(_model, request_model)
+    except EngineNotDispatchedError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except TraceCompilationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except GenerationError as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
     # Serialize response using torch.save (handles tensors correctly).
-    response_data = {"saves": all_saves, "errors": errors, "outputs": generation_outputs}
+    # ``result`` already has the {saves, errors, outputs} shape — wire-
+    # compatible with pre-refactor responses.
     buf = io.BytesIO()
-    torch.save(response_data, buf)
+    torch.save(result, buf)
     resp_bytes = buf.getvalue()
 
     logger.info(
         "Completed request: %d invokes, %d saves (%s), %d errors, %d bytes response",
-        len(generation_outputs),
-        len(all_saves),
-        ", ".join(all_saves.keys()) if all_saves else "none",
-        len(errors),
+        len(result["outputs"]),
+        len(result["saves"]),
+        ", ".join(result["saves"].keys()) if result["saves"] else "none",
+        len(result["errors"]),
         len(resp_bytes),
     )
     return Response(content=resp_bytes, media_type="application/octet-stream")
