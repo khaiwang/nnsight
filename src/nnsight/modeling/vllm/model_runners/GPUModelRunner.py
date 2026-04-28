@@ -1,4 +1,4 @@
-import pickle
+import cloudpickle
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from vllm.distributed.parallel_state import get_pp_group
@@ -209,4 +209,13 @@ class NNsightGPUModelRunner(GPUModelRunner):
         if exceptions:
             saves["__nnsight_exceptions__"] = exceptions
 
-        return pickle.dumps(saves)
+        # cloudpickle, not stdlib pickle: ``saves`` can transitively reach
+        # objects that stdlib pickle refuses (closures from
+        # ``Interleaver.wrap_module``'s local ``output_hook`` /
+        # ``input_hook`` registered on hooked modules, dynamic classes, etc.).
+        # Mirrors what ``CustomCloudPickler`` does for the client→server
+        # request transport. The reader (driver-side) can stay on
+        # ``pickle.loads`` because cloudpickle emits stdlib-pickle-format
+        # bytes — the magic is in the writer's reducers, which point at
+        # reconstruction functions cloudpickle exposes on import.
+        return cloudpickle.dumps(saves)
