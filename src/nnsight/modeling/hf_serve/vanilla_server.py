@@ -20,40 +20,42 @@ Scheduling (each step)::
        - All decoding requests: 1 token each
        - Continuing chunked prefills: up to remaining budget
        - New prefills from pending: up to remaining budget, chunk if needed
-    3. Build inputs at ``len(active)`` dense rows (row i = i-th active)
+    3. Build inputs at ``max_batch_size`` rows, indexed by slot
     4. One forward pass with interleaver hooks, mutating the
        persistent cache in place
     5. Sample for decode + completed prefills; skip for partial chunks
-    6. Remove finished requests (drop their cache rows on next step), loop
+    6. Remove finished requests (free their slots), loop
 
-Dense-row / persistent-cache model:
-    The server owns one ``DynamicCache`` whose batch dim equals the
-    number of active requests. Each request's row is its position in
-    ``self._active``. Each step writes only the new positions into the
-    cache — there is no per-step merge or split. The cache is reconciled
-    to the active set on churn (admission/finish) via
-    ``_reconcile_cache`` — a no-op in steady-state decode.
+Slot / persistent-cache model:
+    The server owns one ``DynamicCache`` whose batch dim equals
+    ``max_batch_size``. Each request is assigned a slot index at
+    admission and holds it until finish. Each step writes only the new
+    positions into the cache — there is no per-step merge or split.
+    Inactive slots are masked out of attention via ``attention_mask=0``.
 
-    Padding still exists across rows whose ``real_seq_len`` differs
-    (HF's ``DynamicCache`` keeps a shared T across all rows), but it
-    is paid once at cache growth, not rebuilt per step. Each request
-    carries a ``cache_mask`` that records which of its persistent-
-    cache positions hold real (vs pad) K/V — same role as before.
+    Padding still exists across slots whose ``real_seq_len`` differs
+    (HF's ``DynamicCache`` keeps a shared T across all rows), but it is
+    paid once at cache growth, not rebuilt per step. Each slot carries a
+    ``cache_mask`` recording which of its persistent-cache positions
+    hold real (vs pad) K/V — same role as before.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, field
 from queue import Queue, Empty
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import torch
-from transformers import DynamicCache
+from transformers import DynamicCache, GenerationConfig
 from transformers.cache_utils import DynamicLayer
+from transformers.generation.logits_process import LogitsProcessorList
 
+from ...intervention.errors import capture_deferred
 from ...intervention.tracing.globals import Globals
 from ..common.request_helper import NNsightRequestHelper
 
@@ -87,12 +89,26 @@ if TYPE_CHECKING:
     from ..language import LanguageModel
 
 
+logger = logging.getLogger(__name__)
+
+
 @dataclass
 class VanillaRequest:
-    """A pending request submitted to the server."""
+    """A pending request submitted to the server.
+
+    Carries a full ``GenerationConfig`` so the server delegates sampling
+    (temperature, top_p, top_k, repetition_penalty, ...) and EOS handling
+    to HF's own primitives — ``model._get_logits_processor`` and the
+    ``LogitsProcessorList`` it returns — rather than reimplementing a
+    subset inline. This is how the paged continuous-batching path
+    (``NNsightCBProcessor._sample``) already works; vanilla used to
+    carry a one-key ``gen_kwargs`` dict and silently ignore everything
+    else, which made ``with model.trace(..., temperature=0.7,
+    do_sample=True):`` come back deterministic.
+    """
     req_id: str
     token_ids: List[int]
-    gen_kwargs: Dict[str, Any]
+    generation_config: GenerationConfig
     mediator: Any
     trace_id: str
     saved_names: List[str]
@@ -108,12 +124,18 @@ class ActiveRequest:
     position in ``self._active`` (dense, reconciled on churn) — not stored
     here. ``cache_mask`` records which positions of that row hold real K/V
     (1) vs pad-token K/V (0).
+
+    ``eos_token_ids`` is a set (not a scalar) because HF model configs
+    like Llama 3 and Qwen expose ``eos_token_id`` as a list of valid
+    termination tokens. Collapsing to the first element (the pre-fix
+    behavior) caused generation to run past the real end-of-turn token.
     """
     req_id: str
     prompt_ids: List[int]
     generated_ids: List[int]
     max_new_tokens: int
-    eos_token_id: int
+    eos_token_ids: set
+    generation_config: Optional[GenerationConfig] = None
     prefilled_len: int = 0
     cache_mask: List[int] = field(default_factory=list)
     finished: bool = False
@@ -170,6 +192,7 @@ class VanillaBatchServer:
         token_budget: int = 512,
         max_batch_size: int = 64,
         mediator_timeout: float = 30.0,
+        worker_context: Optional[Callable[[dict], Any]] = None,
         extra_allowed_model_types: Optional[Any] = None,
     ):
         self.model = model
@@ -181,6 +204,14 @@ class VanillaBatchServer:
         # blocking I/O) would otherwise wedge the entire batch. The
         # interleaver aborts the offending mediator and continues.
         self.mediator_timeout = mediator_timeout
+        # Optional factory that wraps each mediator worker's execution of
+        # user code in a per-thread context (e.g. NDIF's import/builtin
+        # sandbox). Called as ``worker_context(intervention.__globals__)``
+        # inside the worker thread right before ``_intervention(*_args)``.
+        # Installed on the interleaver in ``start()``; the bg generation
+        # thread itself runs no user code, so it intentionally stays
+        # unsandboxed.
+        self.worker_context = worker_context
         # Union the default-supported set with any operator-provided
         # additions. Operators pass an iterable of HF ``model_type``
         # strings they've validated; they cannot remove entries from
@@ -195,6 +226,10 @@ class VanillaBatchServer:
         self._pending: List[VanillaRequest] = []
         self._active: Dict[str, ActiveRequest] = {}
         self._results: Dict[str, dict] = {}
+        # Per-request signaling — either a sync Event (for non-async callers)
+        # or an asyncio.Future (for FastAPI handlers). Futures are set via
+        # loop.call_soon_threadsafe from the background generation thread.
+        self._result_signals: Dict[str, Union[threading.Event, asyncio.Future]] = {}
 
         # Server-owned persistent KV cache. Batch dim equals the number
         # of currently-active requests (dense). HF grows it in T via
@@ -205,10 +240,6 @@ class VanillaBatchServer:
         # the cache currently has rows for, in row order.
         self._persistent_cache: Optional[DynamicCache] = None
         self._cache_req_order: List[str] = []
-        # Per-request signaling — either a sync Event (for non-async callers)
-        # or an asyncio.Future (for FastAPI handlers). Futures are set via
-        # loop.call_soon_threadsafe from the background generation thread.
-        self._result_signals: Dict[str, Union[threading.Event, asyncio.Future]] = {}
 
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -227,6 +258,12 @@ class VanillaBatchServer:
         # mismatch silently corrupting output. Idempotent across
         # stop()/start() cycles (just a set membership check).
         self._check_model_type_supported()
+
+        # Install the worker sandbox on the shared interleaver before the
+        # bg thread starts. Set unconditionally so prior ``stop()``/
+        # ``start()`` cycles pick up a fresh (possibly None) value rather
+        # than inheriting the previous server's policy.
+        self.model.interleaver.worker_context = self.worker_context
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._generation_loop, daemon=True,
@@ -321,16 +358,15 @@ class VanillaBatchServer:
 
         Args:
             mediators: Explicit mediator list. The HTTP handler passes
-                ``tracer.mediators`` because it calls
-                ``_setup_interleaver(init_interleaver=False)`` to avoid
-                racing with the bg thread on ``model.interleaver``;
-                that path cannot rely on ``model.interleaver.mediators``
-                being current. When ``None``, falls back to the shared
-                interleaver's list (for callers that own it exclusively).
+                ``tracer.mediators`` because it calls ``_run_user_fn``
+                without ``_init_shared_interleaver`` to avoid racing with
+                the bg thread on ``model.interleaver``; that path cannot
+                rely on ``model.interleaver.mediators`` being current.
+                When ``None``, falls back to the shared interleaver's list
+                (for callers that own it exclusively).
         """
         input_ids = batched_kwargs.get("input_ids")
         attention_mask = batched_kwargs.get("attention_mask")
-        max_new_tokens = batched_kwargs.pop("max_new_tokens", 20)
 
         prompts = []
         if input_ids is not None:
@@ -361,13 +397,24 @@ class VanillaBatchServer:
         trace_id = str(uuid.uuid4())
         expected_count = len(input_mediators)
 
+        # Build one ``GenerationConfig`` for the whole trace. All invokes
+        # in a batch share the user's kwargs (trace-level), so one config
+        # is attached to every ``VanillaRequest`` below. This is the same
+        # pattern ``model.generate()`` uses internally: start from the
+        # model default, override with user kwargs, validate.
+        #
+        # ``_build_generation_config`` pops consumed keys from
+        # ``batched_kwargs`` so leftover HF-level kwargs (``input_ids``,
+        # ``attention_mask``) stay put for downstream use.
+        gen_cfg = self._build_generation_config(batched_kwargs)
+
         entries = []
         for idx, mediator in enumerate(input_mediators):
             req_id = f"nns_{trace_id}_{idx}"
             entries.append(VanillaRequest(
                 req_id=req_id,
                 token_ids=prompts[idx] if idx < len(prompts) else [],
-                gen_kwargs={"max_new_tokens": max_new_tokens},
+                generation_config=gen_cfg,
                 mediator=mediator,
                 trace_id=trace_id,
                 saved_names=saved_names,
@@ -375,6 +422,61 @@ class VanillaBatchServer:
             ))
 
         return entries
+
+    def _build_generation_config(self, batched_kwargs: dict) -> GenerationConfig:
+        """Merge user kwargs with the model's default ``GenerationConfig``.
+
+        Fields consumed here (``max_new_tokens``, ``temperature``,
+        ``top_p``, ``top_k``, ``do_sample``, ``repetition_penalty``,
+        ``eos_token_id``, ``pad_token_id``, ``min_new_tokens``,
+        ``no_repeat_ngram_size``, etc.) are popped from
+        ``batched_kwargs`` so the caller doesn't forward them again.
+
+        Rejects configurations that continuous batching cannot honor
+        (``num_beams > 1``, ``num_return_sequences > 1``) with a clear
+        error rather than silently collapsing — the equivalence claim
+        to ``model.generate()`` is the whole design contract of the
+        vanilla path, and silent divergence breaks it.
+        """
+        # Start from the model's default generation config. ``from_model_config``
+        # is the official entry point; it works with both HF model-config objects
+        # and dicts.
+        base = GenerationConfig.from_model_config(self.model._model.config)
+
+        # Every attribute on a default-constructed ``GenerationConfig`` is
+        # eligible to override. We intersect with what the user passed so we
+        # don't shadow a field with ``None`` from an unused kwarg slot.
+        default_fields = set(vars(GenerationConfig()).keys())
+        overrides = {
+            k: batched_kwargs.pop(k) for k in list(batched_kwargs.keys())
+            if k in default_fields
+        }
+
+        if overrides:
+            base.update(**overrides)
+
+        # Reject configurations this server can't represent. Beam search
+        # and multi-return-sequence require special batch construction
+        # that continuous batching doesn't support — silently collapsing
+        # them would diverge from ``model.generate()`` output.
+        if (base.num_beams or 1) > 1:
+            raise ValueError(
+                "VanillaBatchServer does not support beam search (num_beams > 1). "
+                "Use local model.generate() for beam search."
+            )
+        if (base.num_return_sequences or 1) > 1:
+            raise ValueError(
+                "VanillaBatchServer does not support num_return_sequences > 1. "
+                "Each invoke produces a single sequence; launch multiple invokes "
+                "for multiple samples."
+            )
+
+        # HF's own validator catches contradictions like do_sample=True +
+        # temperature=0.0, top_p > 1, etc. Fail fast at admission instead of
+        # silently producing wrong output at sampling time.
+        base.validate()
+
+        return base
 
     # ------------------------------------------------------------------
     # Submit and collect
@@ -422,13 +524,31 @@ class VanillaBatchServer:
                 except Empty:
                     continue
 
+            # ``_step_with_rollback`` handles its own per-batch failures
+            # via ``_fail_scheduled``. The catch-all here is a "should
+            # never fire" safety net — if an exception escapes the
+            # rollback wrapper (e.g. bug in ``_fail_scheduled``,
+            # unexpected ``_schedule`` failure), log loudly and scope
+            # cleanup to whatever batch was visible. Do NOT tank
+            # ``self._active`` indiscriminately: siblings that weren't
+            # in the failing scheduled batch are innocent until proven
+            # guilty. The prior indiscriminate behavior was a latent
+            # blast-radius hazard (Problem A of C5).
+            scheduled: List[ScheduledItem] = []
             try:
                 scheduled = self._schedule()
                 if scheduled:
-                    self._step(scheduled)
+                    self._step_with_rollback(scheduled)
             except Exception as e:
-                for req_id in list(self._active.keys()):
-                    self._finish_request(req_id, {"__error__": str(e)})
+                logger.exception(
+                    "Unexpected exception in generation loop — this should "
+                    "have been caught inside _step_with_rollback via "
+                    "_fail_scheduled. Scoping cleanup to the %d scheduled "
+                    "requests visible at failure time.",
+                    len(scheduled),
+                )
+                if scheduled:
+                    self._fail_scheduled(scheduled, e)
 
     def _drain_queue(self):
         """Move submitted requests from queue into pending list."""
@@ -448,12 +568,24 @@ class VanillaBatchServer:
         initialised to all-zero with length equal to the current
         persistent-cache T — none of the cache's existing positions hold
         this request's K/V.
+
+        EOS tokens flow from the request's ``generation_config`` first
+        (so per-trace overrides take effect) and fall back to the model
+        config. Carried as a set to honor multi-EOS configs (Llama 3
+        lists ``[128001, 128008, 128009]``; collapsing to index 0
+        skips the real end-of-turn token).
         """
-        eos_id = getattr(self.model._model.config, "eos_token_id", None)
-        if isinstance(eos_id, list):
-            eos_id = eos_id[0]
-        if eos_id is None:
-            eos_id = -1
+        cfg = req.generation_config
+        eos = cfg.eos_token_id if cfg is not None and cfg.eos_token_id is not None \
+              else getattr(self.model._model.config, "eos_token_id", None)
+        if isinstance(eos, int):
+            eos_ids = {eos}
+        elif isinstance(eos, list):
+            eos_ids = set(eos)
+        else:
+            eos_ids = set()
+
+        max_new_tokens = (cfg.max_new_tokens if cfg is not None else None) or 20
 
         T_cache = (
             self._persistent_cache.get_seq_length()
@@ -464,8 +596,9 @@ class VanillaBatchServer:
             req_id=req.req_id,
             prompt_ids=req.token_ids,
             generated_ids=[],
-            max_new_tokens=req.gen_kwargs.get("max_new_tokens", 20),
-            eos_token_id=eos_id,
+            max_new_tokens=max_new_tokens,
+            eos_token_ids=eos_ids,
+            generation_config=cfg,
             prefilled_len=0,
             cache_mask=[0] * T_cache,
         )
@@ -486,6 +619,16 @@ class VanillaBatchServer:
         requires ``call_soon_threadsafe`` because futures can only be
         set from their owning event loop's thread).
 
+        Cross-thread error handling (I7): both ``call_soon_threadsafe``
+        and the eventual ``set_result`` can raise — closed loop after
+        client disconnect raises ``RuntimeError`` synchronously here;
+        a future that became done in a parallel path between our
+        ``done()`` check and the loop callback running raises
+        ``InvalidStateError`` inside that callback. Either raise must
+        be swallowed: if it propagated to ``_generation_loop``'s
+        catch-all, a single client disconnect would tank every
+        co-batched request.
+
         Popping from ``self._active`` leaves a stale row in the
         persistent cache; the next ``_reconcile_cache`` (start of the
         following step) drops it and compacts the survivors.
@@ -496,10 +639,34 @@ class VanillaBatchServer:
         if signal is None:
             return
         if isinstance(signal, asyncio.Future):
-            # Cross-thread: schedule set_result on the owning loop
-            if not signal.done():
-                signal.get_loop().call_soon_threadsafe(
-                    signal.set_result, saves,
+            if signal.done():
+                # Handler already cancelled / completed via another
+                # path; nothing to signal.
+                return
+
+            def _safe_set_result(fut=signal, value=saves, _req=req_id):
+                try:
+                    fut.set_result(value)
+                except asyncio.InvalidStateError:
+                    # Future completed/cancelled between our ``done()``
+                    # check (bg thread) and this callback running on
+                    # the loop thread. Handler already gone or already
+                    # gave up — fine.
+                    logger.debug(
+                        "set_result on already-done future for req %s",
+                        _req,
+                    )
+
+            try:
+                signal.get_loop().call_soon_threadsafe(_safe_set_result)
+            except RuntimeError:
+                # Loop is closed (handler cancelled, client
+                # disconnected, process shutting down). Cannot
+                # signal — log and move on. Critical: do NOT raise
+                # into the bg generation thread.
+                logger.warning(
+                    "Cannot signal req %s: asyncio loop is closed",
+                    req_id,
                 )
         else:
             signal.set()
@@ -574,8 +741,118 @@ class VanillaBatchServer:
         return scheduled
 
     # ------------------------------------------------------------------
-    # Single step: persistent cache + slot-indexed rows
+    # Single step: pad-and-mask mixed batch
     # ------------------------------------------------------------------
+
+    def _step_with_rollback(self, scheduled: List[ScheduledItem]) -> None:
+        """Run ``_step`` with per-batch failure scoping.
+
+        On any exception, invoke ``_fail_scheduled`` to:
+        - finalize the scheduled batch with ``__error__`` (and ONLY
+          the scheduled batch — innocent siblings in ``_active`` are
+          untouched).
+        - reset per-step shared state (``_interleaver.mediators``,
+          ``helper._batch_req_ids``, etc.) so the next step starts clean.
+        - drop helper.mediators entries for the scheduled req_ids so
+          they don't linger as orphans (pre-fix memory leak: each
+          failed request left a stale dict entry until process exit).
+
+        This is the entry point called by ``_generation_loop``.
+        Tests that patch ``_step`` directly exercise the inner method;
+        the rollback wrapping is applied here.
+        """
+        try:
+            self._step(scheduled)
+        except Exception as e:
+            self._fail_scheduled(scheduled, e)
+
+    def _fail_scheduled(
+        self, scheduled: List[ScheduledItem], exc: Exception,
+    ) -> None:
+        """Finalize ONLY the scheduled batch with ``__error__`` and reset
+        per-step shared state.
+
+        Scope is the scheduled batch, not ``self._active``. Requests
+        currently in ``_active`` but not in ``scheduled`` are untouched
+        — the failure didn't affect them.
+
+        Idempotent: safe to call from both ``_step_with_rollback``'s
+        inner except AND from ``_generation_loop``'s outer safety-net
+        catch-all. Double-invocation for the same batch is a no-op
+        because ``_finish_request`` pops from ``_active`` on first
+        call (so the second call's state checks see nothing to do).
+        """
+        import traceback as _tb
+
+        err_envelope = {
+            "type_name": type(exc).__name__,
+            "message": str(exc),
+            "traceback": "".join(
+                _tb.format_exception(type(exc), exc, exc.__traceback__)
+            ),
+            "is_control_flow": False,
+        }
+
+        helper = self.request_helper
+        model = self.model
+        scheduled_ids = {item.request.req_id for item in scheduled}
+
+        # Cancel stranded mediator workers for the scheduled batch.
+        # ``Interleaver.__enter__`` started a worker thread per mediator
+        # before forward; if forward raised mid-way, those workers are
+        # stuck waiting on condition variables. Cancel so they unwind.
+        # Best-effort: cancel itself failing shouldn't block finalization.
+        for req_id in scheduled_ids:
+            med = helper.mediators.get(req_id)
+            if med is not None:
+                try:
+                    med.cancel()
+                except Exception:
+                    logger.exception(
+                        "Failed to cancel mediator for req_id=%s during "
+                        "batch failure cleanup; continuing.", req_id,
+                    )
+
+        # Clean helper state for the scheduled requests using the same
+        # finalize-cleanup sequence as the normal finish path (see
+        # ``_step``'s per-request failure finalization). If cleanup
+        # itself fails (cleanup inside a failure handler is risky),
+        # fall back to directly dropping the helper.mediators entries
+        # so we don't leak memory.
+        try:
+            matched = helper.match_req_ids(scheduled_ids, strip_suffix=False)
+            finished_keys = helper.finalize_mediators(
+                matched, scheduled_ids, model,
+            )
+            _, removals = helper.collect_saves(matched, finished_keys)
+            helper.cleanup_finished(finished_keys, removals)
+        except Exception:
+            logger.exception(
+                "helper cleanup failed during batch failure handling; "
+                "falling back to direct mediator-dict removal to avoid "
+                "leak. req_ids=%s", scheduled_ids,
+            )
+            for req_id in scheduled_ids:
+                helper.mediators.pop(req_id, None)
+
+        # Reset per-step shared state on the interleaver. The next
+        # ``_step`` call's ``process_batch_groups`` rebuilds all of
+        # these, so resetting here is defensive (clean slate) rather
+        # than strictly required — but it also drops references so
+        # GC can reclaim the failed step's mediators immediately.
+        model.interleaver.mediators = []
+        model.interleaver.batcher.last_batch_group = None
+        model.interleaver.batcher.needs_batching = False
+        helper._batch_req_ids = []
+        helper._num_scheduled_tokens = {}
+
+        # Finalize per-request with the error envelope. After this,
+        # each request is popped from ``_active`` and its caller's
+        # signal is set (see ``_finish_request``).
+        for req_id in scheduled_ids:
+            entry = dict(err_envelope)
+            entry["req_id"] = req_id
+            self._finish_request(req_id, {"__error__": entry})
 
     def _reconcile_cache(self) -> None:
         """Make the persistent cache's rows match the active set, in order.
@@ -658,6 +935,11 @@ class VanillaBatchServer:
         reassigned after the forward — HF's ``DynamicCache.update`` cats
         new K/V onto the stored tensors in place; we never merge or split
         rows per step.
+
+        Called via ``_step_with_rollback`` from ``_generation_loop``;
+        any exception from this method is caught by the rollback
+        wrapper and routed through ``_fail_scheduled`` to scope
+        failure to the scheduled batch only.
         """
         model = self.model
         helper = self.request_helper
@@ -730,9 +1012,14 @@ class VanillaBatchServer:
         if has_mediators:
             # Row-ordered batch_req_ids so each mediator's
             # ``batch_group = [row, 1]`` matches its row in the
-            # ``[B, max_input_len, hidden]`` tensor. ``num_tokens = 1``
-            # per row is intentional for vanilla's padded layout — the
-            # base ``Batcher`` narrows on dim 0 (per-row).
+            # ``[B, max_input_len, hidden]`` tensor.
+            #
+            # ``num_tokens = 1`` per row is intentional for vanilla's
+            # padded layout — the base ``Batcher`` narrows on dim 0
+            # (per-row), so a per-row slice descriptor is correct
+            # regardless of how many prompt tokens a request contributes.
+            # vLLM's packed layout and HF paged's ``cu_seq_lens`` layout
+            # need real per-request token counts; vanilla is different.
             batch_req_ids = [req.req_id for req in active_reqs]
             num_tokens_map = {rid: 1 for rid in batch_req_ids}
             helper.process_batch_groups(num_tokens_map, batch_req_ids, model)
@@ -743,11 +1030,12 @@ class VanillaBatchServer:
             # ``sum(last_batch_group)``; force it to span the full batch
             # so every mediator's ``[row, 1]`` group narrows correctly.
             model.interleaver.batcher.last_batch_group = [B - 1, 1]
-            helper._batch_req_ids = batch_req_ids
-            helper._num_scheduled_tokens = num_tokens_map
+            # Apply per-mediator timeout so a hung user intervention
+            # can't wedge the shared forward thread.
+            model.interleaver.mediator_timeout = self.mediator_timeout
 
             # Per-request error isolation: read each mediator's
-            # ``deferred_exception`` after the forward pass and finalize
+            # ``_deferred_exception`` after the forward pass and finalize
             # only the failing requests below. Raising from ``__exit__``
             # would escape ``_step`` and trip ``_generation_loop``'s
             # catch-all, tanking every co-batched sibling.
@@ -782,8 +1070,8 @@ class VanillaBatchServer:
                 )
 
         # Persistent cache was mutated by HF in place. Reassign in case
-        # HF returned a different wrapper object (it shouldn't, but be
-        # defensive — the returned reference is authoritative).
+        # HF returned a different wrapper object (it shouldn't, but the
+        # returned reference is authoritative).
         self._persistent_cache = outputs.past_key_values
 
         # -- Runtime protocol invariant --
@@ -835,25 +1123,50 @@ class VanillaBatchServer:
                 req.cache_mask + [0] * (max_input_len - n_tok) + [1] * n_tok
             )
 
-        # -- Detect per-mediator deferred exceptions --
-        failed_req_ids: Dict[str, str] = {}
+        # -- Detect per-mediator deferred exceptions and finalize
+        # those requests with ``__error__``. Skips them in the sampling
+        # loop below so we don't append a generated token to a request
+        # the user code never finished setting up.
+        #
+        # ``__error__`` is a full ``DeferredError`` dict (type_name,
+        # message, traceback, is_control_flow) — see
+        # ``intervention.errors.capture_deferred``. The HTTP handler
+        # routes it into the response envelope's ``errors`` list, and
+        # the client re-raises via ``surface_server_errors``.
+        failed_req_ids: Dict[str, Dict[str, Any]] = {}
         for item in scheduled:
             req_id = item.request.req_id
             med = helper.mediators.get(req_id)
             if med is None:
                 continue
-            exc = med.deferred_exception
-            if exc is not None:
-                failed_req_ids[req_id] = str(exc)
+            entry = capture_deferred(med, req_id=req_id)
+            if entry is not None:
+                failed_req_ids[req_id] = entry
                 # Clear so a re-used mediator doesn't re-trigger.
                 med.deferred_exception = None
+                med._deferred_type_name = None
+                med._deferred_traceback = None
+                med._deferred_is_control_flow = False
 
         # -- Sample and update state --
-        # logits has shape (B, vocab). Index by dense row.
-        logits = outputs.logits[:, -1, :]
+        # Gather the scheduled rows out of the [B, vocab] logits into
+        # dense scheduled order, then delegate logit transformations
+        # (temperature, top_p, top_k, repetition_penalty, ...) to HF's
+        # ``LogitsProcessorList`` via ``_sample_next_tokens`` (which
+        # indexes purely by scheduled position). This is what makes
+        # ``with model.trace(..., temperature=0.7, do_sample=True):``
+        # actually stochastic.
+        logits_full = outputs.logits[:, -1, :]  # [B, vocab]
+        gather_rows = torch.tensor(
+            [row_of[item.request.req_id] for item in scheduled],
+            dtype=torch.long, device=logits_full.device,
+        )
+        logits = logits_full.index_select(0, gather_rows)  # dense, scheduled order
+
+        next_tokens = self._sample_next_tokens(logits, scheduled, input_ids)
 
         finished_ids = set()
-        for item in scheduled:
+        for i, item in enumerate(scheduled):
             req = item.request
             if req.req_id in failed_req_ids:
                 continue
@@ -865,23 +1178,23 @@ class VanillaBatchServer:
                     continue
                 # Prefill just completed — sample first decode token
 
-            next_token = logits[row_of[req.req_id]].argmax(dim=-1).item()
+            next_token = int(next_tokens[i].item())
             req.generated_ids.append(next_token)
 
             if req.num_generated >= req.max_new_tokens:
                 finished_ids.add(req.req_id)
-            elif next_token == req.eos_token_id:
+            elif next_token in req.eos_token_ids:
                 finished_ids.add(req.req_id)
 
         # -- 7b. Finalize failed requests with __error__ --
-        for req_id, err in failed_req_ids.items():
+        for req_id, err_entry in failed_req_ids.items():
             # Clean up helper state (matches normal finalize path) so the
             # mediator doesn't linger in ``helper.mediators``.
             matched = helper.match_req_ids({req_id}, strip_suffix=False)
             finished_keys = helper.finalize_mediators(matched, {req_id}, model)
             _, removals = helper.collect_saves(matched, finished_keys)
             helper.cleanup_finished(finished_keys, removals)
-            self._finish_request(req_id, {"__error__": err})
+            self._finish_request(req_id, {"__error__": err_entry})
 
         # -- 8. Finalize finished requests --
         # Collect saves per-request (not across all finished at once) so each
@@ -908,3 +1221,108 @@ class VanillaBatchServer:
             for req_id in finished_ids:
                 self._finish_request(req_id, per_req.get(req_id, {}))
 
+    # ------------------------------------------------------------------
+    # Sampling
+    # ------------------------------------------------------------------
+
+    def _sample_next_tokens(
+        self,
+        logits: torch.Tensor,
+        scheduled: List["ScheduledItem"],
+        step_input_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply HF's ``LogitsProcessorList`` then sample per request's config.
+
+        One ``LogitsProcessorList`` is built per unique ``GenerationConfig``
+        in the batch (in practice all requests in a trace share the same
+        config, so this is usually built once). History-aware processors
+        (``RepetitionPenaltyLogitsProcessor``,
+        ``NoRepeatNGramLogitsProcessor``) need the per-request
+        ``input_ids`` history of shape ``[batch, seq]``; we reconstruct it
+        from ``prompt_ids + generated_ids`` and left-pad to a common
+        length so a single processor call covers the whole batch.
+
+        For ``do_sample=True``, samples via ``multinomial``. Otherwise
+        argmax. Matches what ``model.generate()`` does after the logits
+        processor stage.
+
+        Returns:
+            ``[batch]`` long tensor of next-token ids, aligned with the
+            rows of ``logits`` / ``scheduled``.
+        """
+        batch_size = logits.shape[0]
+        device = logits.device
+        dtype = torch.long
+
+        # Group requests by the id of their GenerationConfig so multiple
+        # configs in one step (rare — would require heterogeneous kwargs
+        # across invokes of one trace) are handled correctly.
+        cfg_groups: Dict[int, tuple] = {}
+        for i, item in enumerate(scheduled):
+            cfg = item.request.generation_config
+            key = id(cfg) if cfg is not None else 0
+            if key not in cfg_groups:
+                cfg_groups[key] = (cfg, [])
+            cfg_groups[key][1].append(i)
+
+        next_tokens = torch.empty(batch_size, dtype=dtype, device=device)
+
+        # Build a padded [batch, max_hist] input_ids tensor covering
+        # every request's full history. The pad token is arbitrary for
+        # the processors that care (they look at the last real tokens);
+        # repetition_penalty scans the whole sequence, so padding with
+        # pad_token_id is safer than 0 to avoid penalizing token 0.
+        pad_id = self.model._model.config.pad_token_id
+        if pad_id is None:
+            pad_id = self.model._model.config.eos_token_id
+            if isinstance(pad_id, list):
+                pad_id = pad_id[0]
+            if pad_id is None:
+                pad_id = 0
+
+        histories = [
+            item.request.prompt_ids + item.request.generated_ids
+            for item in scheduled
+        ]
+        max_hist = max((len(h) for h in histories), default=1)
+        max_hist = max(max_hist, 1)
+        history_ids = torch.full(
+            (batch_size, max_hist), int(pad_id),
+            dtype=dtype, device=device,
+        )
+        for i, h in enumerate(histories):
+            if h:
+                history_ids[i, -len(h):] = torch.tensor(h, dtype=dtype, device=device)
+
+        for cfg, indices in cfg_groups.values():
+            if cfg is None:
+                # No config attached (test plumbing or legacy caller) —
+                # fall back to argmax so tests that bypass build_entries
+                # keep working. The HTTP path always attaches a config.
+                next_tokens[indices] = logits[indices].argmax(dim=-1)
+                continue
+
+            rows = torch.tensor(indices, dtype=torch.long, device=device)
+            row_logits = logits.index_select(0, rows)
+            row_history = history_ids.index_select(0, rows)
+
+            processor = self.model._model._get_logits_processor(
+                generation_config=cfg,
+                input_ids_seq_length=row_history.shape[1],
+                encoder_input_ids=None,
+                prefix_allowed_tokens_fn=None,
+                logits_processor=None,
+                device=device,
+            )
+
+            processed = processor(row_history, row_logits)
+
+            if cfg.do_sample:
+                probs = torch.softmax(processed, dim=-1)
+                sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)
+            else:
+                sampled = processed.argmax(dim=-1)
+
+            next_tokens.index_copy_(0, rows, sampled.to(dtype))
+
+        return next_tokens
