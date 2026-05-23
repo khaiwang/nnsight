@@ -4,9 +4,10 @@ This is the NDIF default backend. It provides true continuous batching —
 requests enter and leave the batch dynamically, mixed prefill and decode
 in the same step — using a token-budget scheduler with chunked prefill.
 
-Uses standard attention and per-request ``DynamicCache``. No paged
-attention, no prefix sharing, no block allocation. Internal operations
-are identical to ``model.generate()``.
+Uses standard attention and a single server-owned ``DynamicCache``
+(persistent across forward passes). No paged attention, no prefix
+sharing, no block allocation. Internal operations are identical to
+``model.generate()``.
 
 The server wraps any ``LanguageModel`` externally — users write
 interventions against ``LanguageModel`` as usual, and the server
@@ -19,18 +20,25 @@ Scheduling (each step)::
        - All decoding requests: 1 token each
        - Continuing chunked prefills: up to remaining budget
        - New prefills from pending: up to remaining budget, chunk if needed
-    3. Build single padded batch (pad-and-mask for mixed cache lengths)
-    4. One forward pass with interleaver hooks
+    3. Build inputs at ``max_batch_size`` rows, indexed by slot
+    4. One forward pass with interleaver hooks, mutating the
+       persistent cache in place
     5. Sample for decode + completed prefills; skip for partial chunks
-    6. Remove finished requests, loop
+    6. Remove finished requests (free their slots), loop
 
-Pad-and-mask strategy:
-    KV caches of different lengths are left-padded with zeros and merged
-    into a single batched ``DynamicCache``. The attention mask marks
-    which cache positions are real (1) vs padding (0). Padding waste is
-    bounded by the length difference when requests first merge; after
-    that, caches grow in lockstep (1 position per step for decode).
-    For short interpretability requests this waste is negligible.
+Slot / persistent-cache model:
+    The server owns one ``DynamicCache`` whose batch dim equals
+    ``max_batch_size``. Each request is assigned a slot index at
+    admission and holds it until finish. Each step writes only the
+    new positions into the cache — there is no per-step merge or
+    split. Inactive slots are masked out of attention via
+    ``attention_mask=0``.
+
+    Padding still exists across slots whose ``real_seq_len`` differs
+    (HF's ``DynamicCache`` keeps a shared T across all rows), but it
+    is paid once at cache growth, not rebuilt per step. Each slot
+    carries a ``cache_mask`` that records which of its persistent-
+    cache positions hold real (vs pad) K/V — same role as before.
 """
 
 from __future__ import annotations
@@ -44,9 +52,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
 from transformers import DynamicCache
-from transformers.cache_utils import DynamicLayer
 
-from ...intervention.batching import Batcher
 from ...intervention.tracing.globals import Globals
 from ..common.request_helper import NNsightRequestHelper
 
@@ -71,15 +77,16 @@ class ActiveRequest:
     """An in-flight request being generated.
 
     Tracks both prefill progress (``prefilled_len``) and decode state.
-    ``cache_mask`` records which positions in the KV cache are real (1)
-    vs padding (0) from batch merging.
+    ``slot_idx`` is the row in the server's persistent ``DynamicCache``
+    assigned at admission and freed at finish. ``cache_mask`` records
+    which positions of that row hold real K/V (1) vs pad-token K/V (0).
     """
     req_id: str
+    slot_idx: int
     prompt_ids: List[int]
     generated_ids: List[int]
     max_new_tokens: int
     eos_token_id: int
-    past_key_values: Optional[DynamicCache]
     prefilled_len: int = 0
     cache_mask: List[int] = field(default_factory=list)
     finished: bool = False
@@ -151,6 +158,19 @@ class VanillaBatchServer:
         self._pending: List[VanillaRequest] = []
         self._active: Dict[str, ActiveRequest] = {}
         self._results: Dict[str, dict] = {}
+
+        # Server-owned persistent KV cache. Allocated lazily on the first
+        # forward (HF instantiates it from the wrapped model's first
+        # ``.update()`` call). Batch dim = ``max_batch_size``; rows are
+        # indexed by request slot. We never replace this object except
+        # via HF's own ``cat``-based growth in T — see ``_step``.
+        self._persistent_cache: Optional[DynamicCache] = None
+        # Free-list of slot indices. Pop on admission, append on finish.
+        # No bytes-zeroing needed on free: there is no prefix cache, so
+        # a freed slot's K/V rows are unreferenced garbage that gets
+        # ignored by the next occupant's ``cache_mask`` (all zeros for
+        # positions written before its admission).
+        self._free_slots: List[int] = list(range(self.max_batch_size))
         # Per-request signaling — either a sync Event (for non-async callers)
         # or an asyncio.Future (for FastAPI handlers). Futures are set via
         # loop.call_soon_threadsafe from the background generation thread.
@@ -318,22 +338,35 @@ class VanillaBatchServer:
                 break
 
     def _activate_request(self, req: VanillaRequest) -> ActiveRequest:
-        """Create an ActiveRequest from a pending VanillaRequest."""
+        """Create an ActiveRequest from a pending VanillaRequest.
+
+        Assigns a slot from the free list. The new request's
+        ``cache_mask`` is initialised to all-zero with length equal to
+        the current persistent-cache T — i.e. none of the cache's
+        existing positions hold this request's K/V (they hold whatever
+        the previous slot occupant or other rows wrote).
+        """
         eos_id = getattr(self.model._model.config, "eos_token_id", None)
         if isinstance(eos_id, list):
             eos_id = eos_id[0]
         if eos_id is None:
             eos_id = -1
 
+        slot = self._free_slots.pop(0)
+        T_cache = (
+            self._persistent_cache.get_seq_length()
+            if self._persistent_cache is not None else 0
+        )
+
         active = ActiveRequest(
             req_id=req.req_id,
+            slot_idx=slot,
             prompt_ids=req.token_ids,
             generated_ids=[],
             max_new_tokens=req.gen_kwargs.get("max_new_tokens", 20),
             eos_token_id=eos_id,
-            past_key_values=DynamicCache(),
             prefilled_len=0,
-            cache_mask=[],
+            cache_mask=[0] * T_cache,
         )
         self._active[req.req_id] = active
 
@@ -351,8 +384,15 @@ class VanillaBatchServer:
         threading.Event signals and asyncio.Future signals (the latter
         requires ``call_soon_threadsafe`` because futures can only be
         set from their owning event loop's thread).
+
+        Frees the request's slot in the persistent cache. No bytes need
+        to be cleared: the next admission to this slot starts with an
+        all-zero ``cache_mask`` so any leftover K/V from the previous
+        occupant is masked out of attention.
         """
-        self._active.pop(req_id, None)
+        active = self._active.pop(req_id, None)
+        if active is not None:
+            self._free_slots.append(active.slot_idx)
         self._results[req_id] = saves
         signal = self._result_signals.pop(req_id, None)
         if signal is None:
@@ -436,85 +476,101 @@ class VanillaBatchServer:
         return scheduled
 
     # ------------------------------------------------------------------
-    # Single step: pad-and-mask mixed batch
+    # Single step: persistent cache + slot-indexed rows
     # ------------------------------------------------------------------
 
     def _step(self, scheduled: List[ScheduledItem]):
         """Run one forward pass for all scheduled requests.
 
-        Builds a single padded batch combining prefill and decode
-        requests. KV caches are left-padded to the same length;
-        the attention mask marks real vs padding positions.
+        Inputs are built at ``max_batch_size`` rows, indexed by slot.
+        Active slots that weren't scheduled this step contribute zero
+        input_ids and a zero attention mask on the new positions —
+        their K/V rows in the persistent cache still grow by
+        ``max_input_len`` positions of pad-token K/V, which are masked
+        out of all future attention via the per-slot ``cache_mask``.
+
+        The persistent cache is passed to HF as-is and reassigned
+        after the forward — HF's ``DynamicCache.update`` cats new K/V
+        onto the stored tensors in place; we never explicitly merge
+        or split rows.
         """
         model = self.model
         helper = self.request_helper
         device = model.device
         pad_token_id = model.tokenizer.pad_token_id or 0
 
-        # -- 1. Compute dimensions --
+        B = self.max_batch_size
         max_input_len = max(item.num_tokens for item in scheduled)
-        max_cache_len = 0
-        for item in scheduled:
-            cache_len = item.request.past_key_values.get_seq_length()
-            if cache_len > max_cache_len:
-                max_cache_len = cache_len
-        max_total_len = max_cache_len + max_input_len
+        T_cache = (
+            self._persistent_cache.get_seq_length()
+            if self._persistent_cache is not None else 0
+        )
+        T_total = T_cache + max_input_len
 
-        # -- 2. Build input_ids, attention_mask, position_ids --
-        batch_size = len(scheduled)
+        # -- Build inputs at max_batch_size rows, slot-indexed --
         input_ids = torch.full(
-            (batch_size, max_input_len), pad_token_id,
+            (B, max_input_len), pad_token_id,
             dtype=torch.long, device=device,
         )
         attention_mask = torch.zeros(
-            (batch_size, max_total_len),
-            dtype=torch.long, device=device,
+            (B, T_total), dtype=torch.long, device=device,
         )
         position_ids = torch.zeros(
-            (batch_size, max_input_len),
-            dtype=torch.long, device=device,
+            (B, max_input_len), dtype=torch.long, device=device,
         )
 
-        for i, item in enumerate(scheduled):
+        # Cache visibility for every active slot (carries from prior steps).
+        # Each active request's ``cache_mask`` has length T_cache by the
+        # invariant maintained at the end of every step.
+        for req in self._active.values():
+            cm = req.cache_mask
+            if cm:
+                attention_mask[req.slot_idx, :len(cm)] = torch.tensor(
+                    cm, dtype=torch.long, device=device,
+                )
+
+        # Per-scheduled-row inputs (writes only into rows we're advancing).
+        scheduled_by_slot: Dict[int, ScheduledItem] = {}
+        for item in scheduled:
             req = item.request
+            slot = req.slot_idx
             n_tok = item.num_tokens
+            scheduled_by_slot[slot] = item
 
             # Left-pad input_ids
-            input_ids[i, max_input_len - n_tok:] = torch.tensor(
+            input_ids[slot, max_input_len - n_tok:] = torch.tensor(
                 item.token_ids, dtype=torch.long, device=device,
             )
-
-            # Attention mask: [cache_mask_padded | input_mask_padded]
-            # Cache portion: left-pad existing cache_mask to max_cache_len
-            cm = req.cache_mask
-            cache_pad = max_cache_len - len(cm)
-            for j, val in enumerate(cm):
-                attention_mask[i, cache_pad + j] = val
-
-            # Input portion: left-pad to max_input_len
-            input_start = max_cache_len + max_input_len - n_tok
-            attention_mask[i, input_start:] = 1
-
-            # Position IDs: based on real sequence position
+            # Input portion of attention mask
+            attention_mask[slot, T_cache + max_input_len - n_tok:] = 1
+            # Position IDs
             seq_start = req.real_seq_len
             for j in range(n_tok):
-                position_ids[i, max_input_len - n_tok + j] = seq_start + j
+                position_ids[slot, max_input_len - n_tok + j] = seq_start + j
 
-        # -- 3. Merge KV caches --
-        past_key_values = self._merge_caches(scheduled, max_cache_len)
-
-        # -- 4. Check if nnsight mediators are active --
+        # -- Forward pass --
         has_mediators = any(
             helper.mediators.get(item.request.req_id) is not None
             for item in scheduled
         )
 
-        # -- 5. Forward pass --
         if has_mediators:
-            batch_req_ids = [item.request.req_id for item in scheduled]
-            num_tokens_map = {item.request.req_id: 1 for item in scheduled}
+            # Slot-ordered batch_req_ids so each mediator's
+            # ``batch_group = [slot_idx, 1]`` matches its row in the
+            # (max_batch_size, seq, hidden) tensor. Empty slots get a
+            # placeholder req_id that won't be in ``helper.mediators``
+            # — process_batch_groups skips the mediator assignment but
+            # still increments ``batch_start`` so row indices stay
+            # aligned with slot indices.
+            slot_to_req = {
+                req.slot_idx: req.req_id for req in self._active.values()
+            }
+            batch_req_ids = [
+                slot_to_req.get(s, f"__empty_slot_{s}__") for s in range(B)
+            ]
+            num_tokens_map = {rid: 1 for rid in batch_req_ids}
             helper.process_batch_groups(num_tokens_map, batch_req_ids, model)
-            model.interleaver.batcher.needs_batching = batch_size > 1
+            model.interleaver.batcher.needs_batching = B > 1
             helper._batch_req_ids = batch_req_ids
             helper._num_scheduled_tokens = num_tokens_map
 
@@ -530,7 +586,7 @@ class VanillaBatchServer:
                         input_ids=input_ids,
                         attention_mask=attention_mask,
                         position_ids=position_ids,
-                        past_key_values=past_key_values,
+                        past_key_values=self._persistent_cache,
                         use_cache=True,
                     )
             finally:
@@ -549,17 +605,31 @@ class VanillaBatchServer:
                     input_ids=input_ids,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_values=past_key_values,
+                    past_key_values=self._persistent_cache,
                     use_cache=True,
                 )
 
-        # -- 6. Split output cache back to per-request --
-        self._split_cache(scheduled, outputs.past_key_values, max_cache_len, max_input_len)
+        # Persistent cache was mutated by HF in place. Reassign in case
+        # HF returned a different wrapper object (it shouldn't, but be
+        # defensive — the returned reference is authoritative).
+        self._persistent_cache = outputs.past_key_values
 
-        # -- 6b. Detect per-mediator deferred exceptions and finalize
-        # those requests with ``__error__``. Skips them in the sampling
-        # loop below so we don't append a generated token to a request
-        # the user code never finished setting up.
+        # -- Update cache_mask for ALL active slots --
+        # The persistent cache grew by max_input_len positions on every
+        # row uniformly (HF cat). For each active slot, the new entries
+        # are real (1) for its scheduled tokens and pad (0) for the
+        # left-padding positions. Non-scheduled active slots get
+        # max_input_len pad entries — their K/V at those positions
+        # comes from pad_token_id projected through W_k/W_v and must
+        # never be attended to.
+        for req in self._active.values():
+            item = scheduled_by_slot.get(req.slot_idx)
+            n_tok = item.num_tokens if item is not None else 0
+            req.cache_mask = (
+                req.cache_mask + [0] * (max_input_len - n_tok) + [1] * n_tok
+            )
+
+        # -- Detect per-mediator deferred exceptions --
         failed_req_ids: Dict[str, str] = {}
         for item in scheduled:
             req_id = item.request.req_id
@@ -572,11 +642,12 @@ class VanillaBatchServer:
                 # Clear so a re-used mediator doesn't re-trigger.
                 med.deferred_exception = None
 
-        # -- 7. Sample and update state --
-        logits = outputs.logits[:, -1, :]  # [batch, vocab] — last position (left-padded)
+        # -- Sample and update state --
+        # logits has shape (max_batch_size, vocab). Index by slot_idx.
+        logits = outputs.logits[:, -1, :]
 
         finished_ids = set()
-        for i, item in enumerate(scheduled):
+        for item in scheduled:
             req = item.request
             if req.req_id in failed_req_ids:
                 continue
@@ -588,7 +659,7 @@ class VanillaBatchServer:
                     continue
                 # Prefill just completed — sample first decode token
 
-            next_token = logits[i].argmax(dim=-1).item()
+            next_token = logits[req.slot_idx].argmax(dim=-1).item()
             req.generated_ids.append(next_token)
 
             if req.num_generated >= req.max_new_tokens:
@@ -631,125 +702,3 @@ class VanillaBatchServer:
             for req_id in finished_ids:
                 self._finish_request(req_id, per_req.get(req_id, {}))
 
-    # ------------------------------------------------------------------
-    # Cache merge / split helpers
-    # ------------------------------------------------------------------
-
-    def _get_layer_devices(self) -> List[torch.device]:
-        """Per-layer devices for the wrapped HF model (cached).
-
-        Handles multi-GPU shards from ``device_map="auto"``. Reads each
-        transformer layer's parameter device directly — works whether or
-        not ``hf_device_map`` was set, and independent of architecture.
-        """
-        cached = getattr(self, "_layer_devices_cached", None)
-        if cached is not None:
-            return cached
-
-        hf_model = self.model._model
-        for path in ("model.layers", "transformer.h", "gpt_neox.layers", "transformer.layers"):
-            module = hf_model
-            found = True
-            for part in path.split("."):
-                if not hasattr(module, part):
-                    found = False
-                    break
-                module = getattr(module, part)
-            if found and hasattr(module, "__len__") and len(module) > 0:
-                self._layer_devices_cached = [
-                    next(layer.parameters()).device for layer in module
-                ]
-                return self._layer_devices_cached
-
-        raise RuntimeError(
-            "Could not locate transformer layer list on model; "
-            "add its path to _get_layer_devices."
-        )
-
-    def _merge_caches(
-        self,
-        scheduled: List[ScheduledItem],
-        max_cache_len: int,
-    ) -> Optional[DynamicCache]:
-        """Merge per-request DynamicCaches into one batched cache.
-
-        Allocates each layer's K/V on that layer's own device (handles
-        ``device_map="auto"`` sharding). Left-pads shorter caches with
-        zeros to ``max_cache_len``. Returns ``None`` if all caches are
-        empty (pure prefill batch).
-        """
-        if max_cache_len == 0:
-            return None
-
-        ref_layer = None
-        for item in scheduled:
-            c = item.request.past_key_values
-            if c.get_seq_length() > 0:
-                ref_layer = c.layers[0]
-                break
-        if ref_layer is None:
-            return None
-
-        _, num_heads, _, head_dim = ref_layer.keys.shape
-        dtype = ref_layer.keys.dtype
-        layer_devices = self._get_layer_devices()
-        num_layers = len(layer_devices)
-        batch = len(scheduled)
-
-        merged = DynamicCache()
-        for layer_idx in range(num_layers):
-            dev = layer_devices[layer_idx]
-            keys = torch.zeros(batch, num_heads, max_cache_len, head_dim, dtype=dtype, device=dev)
-            vals = torch.zeros_like(keys)
-
-            for i, item in enumerate(scheduled):
-                req_cache = item.request.past_key_values
-                seq_len = req_cache.get_seq_length()
-                if seq_len > 0:
-                    rk = req_cache.layers[layer_idx].keys
-                    rv = req_cache.layers[layer_idx].values
-                    keys[i, :, max_cache_len - seq_len:, :] = rk[0].to(dev, non_blocking=True)
-                    vals[i, :, max_cache_len - seq_len:, :] = rv[0].to(dev, non_blocking=True)
-
-            layer = DynamicLayer()
-            layer.update(keys, vals)
-            merged.layers.append(layer)
-
-        return merged
-
-    def _split_cache(
-        self,
-        scheduled: List[ScheduledItem],
-        output_cache: DynamicCache,
-        max_cache_len: int,
-        max_input_len: int,
-    ):
-        """Split batched output cache back to per-request caches.
-
-        Each slice stays on its layer's device (the next step's merge
-        expects tensors to already be device-correct). ``.contiguous()``
-        detaches the per-request handle from the shared batched storage.
-        """
-        num_layers = len(output_cache.layers)
-
-        for i, item in enumerate(scheduled):
-            req = item.request
-            n_tok = item.num_tokens
-
-            per_req = DynamicCache()
-            for layer_idx in range(num_layers):
-                out_layer = output_cache.layers[layer_idx]
-                k = out_layer.keys[i:i+1].contiguous()
-                v = out_layer.values[i:i+1].contiguous()
-                new_layer = DynamicLayer()
-                new_layer.update(k, v)
-                per_req.layers.append(new_layer)
-            req.past_key_values = per_req
-
-            # Update cache_mask: [old_mask_padded_to_max_cache | input_mask_padded]
-            old_mask = req.cache_mask
-            cache_pad = max_cache_len - len(old_mask)
-            new_mask = [0] * cache_pad + old_mask
-            input_mask = [0] * (max_input_len - n_tok) + [1] * n_tok
-            new_mask.extend(input_mask)
-            req.cache_mask = new_mask

@@ -109,7 +109,6 @@ class TestVanillaServer:
         from nnsight.modeling.hf_serve.vanilla_server import (
             VanillaBatchServer, VanillaRequest, ActiveRequest,
         )
-        from transformers import DynamicCache
 
         server = VanillaBatchServer(model, token_budget=10)
 
@@ -122,16 +121,16 @@ class TestVanillaServer:
         server._pending.append(req)
 
         # Mock: skip mediator registration (no real mediator)
-        original_activate = server._activate_request
         def mock_activate(vr):
             eos_id = getattr(model._model.config, "eos_token_id", None)
             if isinstance(eos_id, list):
                 eos_id = eos_id[0]
+            slot = server._free_slots.pop(0)
             active = ActiveRequest(
-                req_id=vr.req_id, prompt_ids=vr.token_ids,
+                req_id=vr.req_id, slot_idx=slot,
+                prompt_ids=vr.token_ids,
                 generated_ids=[], max_new_tokens=5,
                 eos_token_id=eos_id or -1,
-                past_key_values=DynamicCache(),
                 prefilled_len=0, cache_mask=[],
             )
             server._active[vr.req_id] = active
@@ -150,15 +149,16 @@ class TestVanillaServer:
         from nnsight.modeling.hf_serve.vanilla_server import (
             VanillaBatchServer, VanillaRequest, ActiveRequest,
         )
-        from transformers import DynamicCache
 
         server = VanillaBatchServer(model, token_budget=5)
 
         # Add a decoding request (already prefilled)
+        decode_slot = server._free_slots.pop(0)
         decode_req = ActiveRequest(
-            req_id="decode_0", prompt_ids=[1, 2, 3],
+            req_id="decode_0", slot_idx=decode_slot,
+            prompt_ids=[1, 2, 3],
             generated_ids=[4], max_new_tokens=10,
-            eos_token_id=-1, past_key_values=DynamicCache(),
+            eos_token_id=-1,
             prefilled_len=3, cache_mask=[1, 1, 1, 1],
         )
         server._active["decode_0"] = decode_req
@@ -172,10 +172,12 @@ class TestVanillaServer:
         server._pending.append(pending)
 
         def mock_activate(vr):
+            slot = server._free_slots.pop(0)
             active = ActiveRequest(
-                req_id=vr.req_id, prompt_ids=vr.token_ids,
+                req_id=vr.req_id, slot_idx=slot,
+                prompt_ids=vr.token_ids,
                 generated_ids=[], max_new_tokens=5,
-                eos_token_id=-1, past_key_values=DynamicCache(),
+                eos_token_id=-1,
                 prefilled_len=0, cache_mask=[],
             )
             server._active[vr.req_id] = active
@@ -562,11 +564,12 @@ class TestCrossRequestBatching:
             eos_id = getattr(model._model.config, "eos_token_id", None)
             if isinstance(eos_id, list):
                 eos_id = eos_id[0]
+            slot = server._free_slots.pop(0)
             active = ActiveRequest(
-                req_id=vr.req_id, prompt_ids=vr.token_ids,
+                req_id=vr.req_id, slot_idx=slot,
+                prompt_ids=vr.token_ids,
                 generated_ids=[], max_new_tokens=vr.gen_kwargs.get("max_new_tokens", 5),
                 eos_token_id=eos_id or -1,
-                past_key_values=DynamicCache(),
                 prefilled_len=0, cache_mask=[],
             )
             server._active[vr.req_id] = active
@@ -1081,70 +1084,21 @@ class TestMultiGPUCache:
         assert early_dev.type == "cuda" and early_dev.index == 0
         assert late_dev.type == "cuda" and late_dev.index == 1
 
-    def test_merged_cache_layer_devices(self, split_model):
-        """Directly assert ``_merge_caches`` places per-layer K/V on the
-        layer's own device.
-
-        Populates per-request caches with tensors on cuda:0 (as if from
-        a previous step that hadn't yet been device-corrected), calls
-        ``_merge_caches``, and checks that layer 2's merged K/V lives on
-        cuda:0 while layer 9's lives on cuda:1 — i.e. the merge code is
-        copying per-layer onto the layer's device.
-        """
-        from transformers import DynamicCache
-        from transformers.cache_utils import DynamicLayer
-        from nnsight.modeling.hf_serve.vanilla_server import (
-            VanillaBatchServer, ActiveRequest, ScheduledItem,
-        )
-
-        server = VanillaBatchServer(split_model)
-        num_heads = split_model._model.config.n_head
-        head_dim = split_model._model.config.n_embd // num_heads
-        num_layers = split_model._model.config.n_layer
-        seq_len = 4
-
-        def make_cache_on(device):
-            cache = DynamicCache()
-            for _ in range(num_layers):
-                k = torch.zeros(1, num_heads, seq_len, head_dim, device=device)
-                v = torch.zeros_like(k)
-                layer = DynamicLayer()
-                layer.update(k, v)
-                cache.layers.append(layer)
-            return cache
-
-        reqs = []
-        for i in range(2):
-            reqs.append(ActiveRequest(
-                req_id=f"req_{i}",
-                prompt_ids=[0] * seq_len,
-                generated_ids=[],
-                max_new_tokens=1,
-                eos_token_id=-1,
-                past_key_values=make_cache_on(torch.device("cuda:0")),
-                prefilled_len=seq_len,
-                cache_mask=[1] * seq_len,
-            ))
-        scheduled = [
-            ScheduledItem(request=r, num_tokens=1, is_prefill=False, token_ids=[0])
-            for r in reqs
-        ]
-
-        merged = server._merge_caches(scheduled, max_cache_len=seq_len)
-        assert merged is not None
-        assert len(merged.layers) == num_layers
-        assert merged.layers[2].keys.device.index == 0
-        assert merged.layers[9].keys.device.index == 1
-        assert merged.layers[2].values.device.index == 0
-        assert merged.layers[9].values.device.index == 1
+    # NOTE: ``test_merged_cache_layer_devices`` was removed alongside the
+    # ``_merge_caches`` / ``_split_cache`` helpers. Per-layer device
+    # placement is now an emergent property: HF's ``DynamicCache.update``
+    # is called by each layer's own forward, so the K/V it stores is
+    # already on the layer's own device. The behavioral equivalent is
+    # covered by ``test_prefill_decode_cycle_on_split_model`` below,
+    # which runs a real trace across both GPUs.
 
     def test_prefill_decode_cycle_on_split_model(self, split_model):
         """End-to-end trace over a device_map-split model.
 
-        Exercises ``_merge_caches`` / ``_split_cache`` on every decode
-        step. If those allocated the merged cache on a single device,
-        attention on layer 9 (cuda:1) would crash with a device-mismatch
-        error inside ``torch.cat``.
+        Exercises the persistent batched cache on every decode step
+        across a multi-device shard. If the cache mishandled per-layer
+        device placement, attention on layer 9 (cuda:1) would crash
+        with a device-mismatch error inside ``torch.cat``.
         """
         from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
 
