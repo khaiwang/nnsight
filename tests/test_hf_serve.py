@@ -1368,7 +1368,7 @@ class TestWorkerContext:
                         )
                     if saves:
                         all_saves.update(saves)
-                tracer.push(all_saves)
+                _deliver_saves(tracer, all_saves)
 
         return VanillaServerBackend(server)
 
@@ -1561,15 +1561,6 @@ class TestWorkerContext:
             server.stop()
             self._reset_interleaver(model)
 
-    @pytest.mark.xfail(
-        reason=(
-            "Same root cause as PR1's TestEndToEndTrace xfail: custom test "
-            "backend's tracer.push(server_collected_dict) collides with dev's "
-            "Globals.saves filter. Fix lives downstream once we adapt the "
-            "test harness (or extend Tracer.push with a trust=True path)."
-        ),
-        strict=False,
-    )
     def test_per_request_allowlist_isolation(self, model):
         """Per-request allowlists are honored — request A's permission
         does not bleed into request B's check, even though A ran first
