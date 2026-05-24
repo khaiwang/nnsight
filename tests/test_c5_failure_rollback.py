@@ -60,7 +60,6 @@ class TestFailureScope:
                 generated_ids=[1, 2, 3],
                 max_new_tokens=10,
                 eos_token_ids=set(),
-                past_key_values=DynamicCache(),
                 prefilled_len=3,
                 cache_mask=[1, 1, 1],
             )
@@ -239,7 +238,6 @@ class TestBgLoopSafetyNet:
                 req_id=rid,
                 prompt_ids=[1, 2], generated_ids=[1, 2],
                 max_new_tokens=5, eos_token_ids=set(),
-                past_key_values=DynamicCache(),
                 prefilled_len=2, cache_mask=[1, 1],
             )
             server._active[rid] = active
