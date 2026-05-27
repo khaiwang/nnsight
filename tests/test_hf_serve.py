@@ -16,6 +16,25 @@ except ImportError:
     HAS_CB = False
 
 
+def _deliver_saves(tracer, saves):
+    """Mirror the real serve boundary: re-mark, then push.
+
+    The server's ``collect_saves``/``cleanup_finished`` discards the saved
+    values' ids from ``Globals.saves`` once a request finishes, and the real
+    client re-creates them via ``torch.load`` (fresh ids). Either way the
+    values reach the client unmarked, so ``local_serve``/``remote`` re-mark
+    each one before ``tracer.push`` (see ``local_serve.py``'s ``_send``) or
+    push's ``id(v) in Globals.saves`` root-filter would drop them. These
+    in-process test backends skip the serialize/deserialize hop, so they must
+    re-mark explicitly to honor the same contract.
+    """
+    from nnsight.intervention.tracing.globals import save as _mark_saved
+
+    for value in saves.values():
+        _mark_saved(value)
+    tracer.push(saves)
+
+
 # ------------------------------------------------------------------
 # Fixtures
 # ------------------------------------------------------------------
@@ -738,16 +757,6 @@ class TestMediatorTimeout:
             model.interleaver.mediator_timeout = original_timeout
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Custom test backend's tracer.push(dict) doesn't compose with dev's "
-        "lazy-hook Tracer.push, which filters by id(v) in Globals.saves and "
-        "then clears the set. Server-collected saves either don't pass the "
-        "filter or get re-pushed against an already-cleared set. Fix in PR 2 "
-        "(NDIF integration glue) where save scoping moves to mediator-level."
-    ),
-    strict=False,
-)
 class TestEndToEndTrace:
     """Drive a real nnsight trace through VanillaBatchServer.
 
@@ -805,7 +814,7 @@ class TestEndToEndTrace:
                         )
                     if saves:
                         all_saves.update(saves)
-                tracer.push(all_saves)
+                _deliver_saves(tracer, all_saves)
 
         return VanillaServerBackend(server)
 
@@ -870,13 +879,6 @@ class TestEndToEndTrace:
         assert not torch.allclose(final, direct.logits, atol=1e-3)
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Same root cause as TestEndToEndTrace: server-collected saves don't "
-        "round-trip through dev's Tracer.push filter. Fix in PR 2."
-    ),
-    strict=False,
-)
 class TestErrorIsolation:
     """One failing intervention must not tank co-batched siblings.
 
@@ -925,7 +927,7 @@ class TestErrorIsolation:
                     assert got, f"Timed out waiting on {entry.req_id}"
                     saves = self_inner.server.get_result(entry.req_id) or {}
                     merged.update(saves)
-                tracer.push(merged)
+                _deliver_saves(tracer, merged)
 
         return CollectingBackend(server)
 
@@ -1067,7 +1069,7 @@ class TestMultiGPUCache:
                         )
                     if saves:
                         all_saves.update(saves)
-                tracer.push(all_saves)
+                _deliver_saves(tracer, all_saves)
 
         return VanillaServerBackend(server)
 

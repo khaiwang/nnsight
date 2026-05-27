@@ -507,6 +507,14 @@ class VanillaBatchServer:
         if not any(rid in old_pos for rid in desired):
             self._persistent_cache = None
             self._cache_req_order = desired
+            # The new cache rebuilds at T=0, so no active row has any
+            # cached K/V. Their ``cache_mask`` must reset to empty too —
+            # otherwise a request admitted while the dropped cache still
+            # held T positions keeps a length-T mask that never matches
+            # the rebuilt cache, eventually overrunning the per-step
+            # attention_mask slice (``attention_mask[row, :len(cm)]``).
+            for rid in desired:
+                self._active[rid].cache_mask = []
             return
 
         T = self._persistent_cache.get_seq_length()
