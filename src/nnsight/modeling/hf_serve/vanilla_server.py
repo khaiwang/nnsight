@@ -57,6 +57,32 @@ from transformers.cache_utils import DynamicLayer
 from ...intervention.tracing.globals import Globals
 from ..common.request_helper import NNsightRequestHelper
 
+
+# HF ``config.model_type`` strings for architectures we've validated
+# compose with vanilla's batching protocol (decoder-only, returns
+# ``DynamicCache`` without internal eviction). The CB server is an
+# opt-in accelerator for hot model families, not a universal backend —
+# unlisted models fall back to plain ``model.trace`` / ``generate``
+# instead of being silently corrupted by a protocol mismatch.
+#
+# Extend via PR after a parity check against ``model.generate(batch_size>1)``,
+# or pass ``extra_allowed_model_types=`` to ``VanillaBatchServer`` to
+# admit one without a code change.
+_VANILLA_SUPPORTED_MODEL_TYPES: frozenset = frozenset({
+    "gpt2",                                  # test fixture
+    "llama",                                 # Llama 1/2/3.x, CodeLlama, Tulu, SmolLM2 (model_type=llama)
+    "qwen2", "qwen3", "qwen2_moe", "qwen3_moe",
+    "mistral",                               # sliding-window enforced via attn mask, no DynamicCache eviction
+    "mixtral",                               # MoE, dense K/V per layer
+    "gemma", "gemma2",                       # Gemma 2 sliding-window confirmed empirically
+    "gpt_neox",                              # GPT-NeoX, Pythia
+    "olmo", "olmo2", "olmoe",
+    "phi", "phi3",
+    "falcon",
+    "starcoder2",
+    "deepseek_v2", "deepseek_v3",
+})
+
 if TYPE_CHECKING:
     from ..language import LanguageModel
 
@@ -144,6 +170,7 @@ class VanillaBatchServer:
         token_budget: int = 512,
         max_batch_size: int = 64,
         mediator_timeout: float = 30.0,
+        extra_allowed_model_types: Optional[Any] = None,
     ):
         self.model = model
         self.request_helper = NNsightRequestHelper()
@@ -154,6 +181,15 @@ class VanillaBatchServer:
         # blocking I/O) would otherwise wedge the entire batch. The
         # interleaver aborts the offending mediator and continues.
         self.mediator_timeout = mediator_timeout
+        # Union the default-supported set with any operator-provided
+        # additions. Operators pass an iterable of HF ``model_type``
+        # strings they've validated; they cannot remove entries from
+        # the default (forking the module-level set is the way to do
+        # that — explicit is better than implicit subtraction).
+        self.allowed_model_types: frozenset = frozenset(
+            _VANILLA_SUPPORTED_MODEL_TYPES
+            | (set(extra_allowed_model_types) if extra_allowed_model_types else set())
+        )
 
         self._request_queue: Queue[VanillaRequest] = Queue()
         self._pending: List[VanillaRequest] = []
@@ -184,12 +220,80 @@ class VanillaBatchServer:
     def start(self):
         if self._thread is not None and self._thread.is_alive():
             return
+        # Refuse to start on models we haven't validated. The CB server
+        # is opt-in acceleration for hot families, not a universal
+        # backend; unlisted models should use ``model.trace`` /
+        # ``model.generate`` directly rather than risk a protocol
+        # mismatch silently corrupting output. Idempotent across
+        # stop()/start() cycles (just a set membership check).
+        self._check_model_type_supported()
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._generation_loop, daemon=True,
             name="vanilla-cb-server",
         )
         self._thread.start()
+
+    def _check_model_type_supported(self) -> None:
+        """Refuse to start unless ``model_type`` is in the validated allowlist.
+
+        The CB server is an opt-in accelerator for hot model families,
+        not a universal backend. Architectures vary along too many axes
+        (attention variants, cache layouts, multimodal inputs,
+        encoder-decoder topologies, SSM state schemas, …) to characterise
+        "supported" by introspection — any negative test we could write
+        would be incomplete in the direction that hurts users
+        (silent-corruption false negative). So instead we ship a
+        positive list of HF ``model_type`` strings we've validated,
+        and everything else falls back to the always-correct slow path
+        (``with model.trace(...)`` / ``model.generate(...)``).
+
+        Sources of truth:
+          * :data:`_VANILLA_SUPPORTED_MODEL_TYPES` — module-level
+            default, grown by PR as new families are validated against
+            ``model.generate(batch_size > 1)``.
+          * Constructor kwarg ``extra_allowed_model_types`` — operator
+            extension for in-house / pre-release models they've
+            validated themselves; unioned with the default.
+
+        The runtime invariant in :meth:`_step` is a defense-in-depth
+        backstop against drift *within* the allowlist (e.g. a future
+        HF release that changes a listed family's cache class, or a
+        custom subclass whose internals diverged). The allowlist gates
+        entry; the invariant catches drift.
+        """
+        cfg = self.model._model.config
+        model_type = cfg.model_type
+        if model_type in self.allowed_model_types:
+            return
+        model_class = type(self.model._model).__name__
+        raise RuntimeError(
+            f"VanillaBatchServer does not support this model.\n"
+            f"\n"
+            f"  Model class: {model_class}\n"
+            f"  model_type:  {model_type!r}\n"
+            f"\n"
+            f"This server is an opt-in continuous-batching accelerator for "
+            f"validated model families. Only ``model_type`` strings we've "
+            f"checked against ``model.generate(batch_size > 1)`` are admitted; "
+            f"unlisted models would risk silent output corruption from "
+            f"protocol mismatches (multimodal inputs dropped, encoder pass "
+            f"never issued, non-DynamicCache state, …).\n"
+            f"\n"
+            f"  Currently supported: {sorted(self.allowed_model_types)}\n"
+            f"\n"
+            f"Options:\n"
+            f"  - Use ``with model.trace(...)`` or ``model.generate(...)`` "
+            f"directly (no continuous batching) — works for any model HF "
+            f"supports.\n"
+            f"  - If you've validated this architecture composes with "
+            f"vanilla's protocol (decoder-only, returns DynamicCache, no "
+            f"internal cache eviction), pass "
+            f"``extra_allowed_model_types={{{model_type!r}}}`` to the "
+            f"server constructor.\n"
+            f"  - For paged/optimized paths: HF paged (NNsightCBManager) "
+            f"or vLLM serve."
+        )
 
     def stop(self, timeout: float = 5.0):
         self._stop.set()
@@ -681,6 +785,40 @@ class VanillaBatchServer:
         # HF returned a different wrapper object (it shouldn't, but be
         # defensive — the returned reference is authoritative).
         self._persistent_cache = outputs.past_key_values
+
+        # -- Runtime protocol invariant --
+        # Architecture-agnostic backstop to the allowlist gate in
+        # ``_check_model_type_supported``: catches drift *within* the
+        # allowed set — e.g. a future HF release that changes a listed
+        # family's cache class, or a custom subclass whose internals
+        # diverged. The allowlist controls entry; these two checks
+        # guard the contract itself (cache class identity, T grows by
+        # exactly max_input_len). Cost: one isinstance + one int
+        # compare per step. Fails loudly *before* the cache_mask
+        # update would corrupt the invariant.
+        if not isinstance(self._persistent_cache, DynamicCache):
+            raise RuntimeError(
+                f"VanillaBatchServer protocol violation: model returned "
+                f"past_key_values of type "
+                f"{type(self._persistent_cache).__name__}, but vanilla's "
+                f"persistent-cache protocol requires ``DynamicCache``. "
+                f"This model substitutes its own cache class internally "
+                f"(e.g. ``HybridCache`` / ``MambaCache`` / ``StaticCache``). "
+                f"Use ``model.generate(...)`` locally, the HF paged path "
+                f"(NNsightCBManager), or vLLM serve instead."
+            )
+        T_returned = self._persistent_cache.get_seq_length()
+        if T_returned != T_cache + max_input_len:
+            raise RuntimeError(
+                f"VanillaBatchServer protocol violation: persistent cache "
+                f"T went from {T_cache} to {T_returned}, expected "
+                f"{T_cache + max_input_len} (grew by max_input_len="
+                f"{max_input_len}). The model is mutating cache positions "
+                f"in ways our protocol doesn't support (eviction, block-"
+                f"rounding, sliding-window kv compaction, etc.) — the "
+                f"``len(cache_mask) == T`` invariant would break on the "
+                f"next step. Use ``model.generate(...)`` locally instead."
+            )
 
         # -- Update cache_mask for ALL active rows --
         # The persistent cache grew by max_input_len positions on every

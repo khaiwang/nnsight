@@ -212,6 +212,106 @@ class TestVanillaServer:
 
 
 # ------------------------------------------------------------------
+# Model-type allowlist tests
+# ------------------------------------------------------------------
+
+class TestModelTypeAllowlist:
+    """``_check_model_type_supported`` gates on the validated allowlist.
+
+    The server is an opt-in accelerator for hot model families; unlisted
+    models fall back to plain ``model.trace`` / ``model.generate``. The
+    allowlist is the only gate (no protocol-introspection denylist) — its
+    incompleteness only costs the slow path, never silent corruption.
+    """
+
+    def _fake_model(self, model_type: str):
+        """Minimal model stub with a ``model_type`` config.
+
+        ``VanillaBatchServer.__init__`` only reads ``self.model._model``;
+        the check only reads ``model._model.config.model_type``. Anything
+        else can be a SimpleNamespace.
+        """
+        import types
+        return types.SimpleNamespace(
+            _model=types.SimpleNamespace(
+                config=types.SimpleNamespace(model_type=model_type),
+            ),
+        )
+
+    @pytest.mark.parametrize("mt", [
+        "llama", "qwen2", "qwen3", "mistral", "mixtral",
+        "gemma2", "gpt2", "gpt_neox", "phi3", "falcon",
+        "deepseek_v3",
+    ])
+    def test_default_allowlist_admits_validated_families(self, mt):
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        server = VanillaBatchServer(self._fake_model(mt))
+        server._check_model_type_supported()   # no raise
+
+    @pytest.mark.parametrize("mt", [
+        # Each of these would have been a separate denylist case under
+        # the previous design; the allowlist subsumes them by not listing.
+        "t5",          # encoder-decoder
+        "bart",        # encoder-decoder
+        "llava",       # vision-language
+        "qwen2_vl",    # vision-language
+        "mamba",       # SSM
+        "rwkv6",       # linear-attention
+        "whisper",     # audio + encoder-decoder
+        "some_unknown_future_arch",
+    ])
+    def test_default_allowlist_rejects_unvalidated_with_clear_message(self, mt):
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        server = VanillaBatchServer(self._fake_model(mt))
+        with pytest.raises(RuntimeError, match=r"does not support this model"):
+            server._check_model_type_supported()
+
+    def test_error_message_names_alternatives(self):
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        server = VanillaBatchServer(self._fake_model("t5"))
+        with pytest.raises(RuntimeError) as excinfo:
+            server._check_model_type_supported()
+        msg = str(excinfo.value)
+        # Operator must see what to do next: the supported list, the
+        # extension knob, and the fallback paths.
+        assert "model.trace" in msg or "model.generate" in msg
+        assert "extra_allowed_model_types" in msg
+        assert "'t5'" in msg or '"t5"' in msg
+
+    def test_extra_allowed_model_types_admits_custom(self):
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        server = VanillaBatchServer(
+            self._fake_model("my_company_llama_fork"),
+            extra_allowed_model_types={"my_company_llama_fork"},
+        )
+        server._check_model_type_supported()   # no raise
+
+    def test_extra_allowed_extends_does_not_replace(self):
+        # Adding an extra must NOT drop default entries.
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        server = VanillaBatchServer(
+            self._fake_model("llama"),
+            extra_allowed_model_types={"my_company_llama_fork"},
+        )
+        server._check_model_type_supported()   # llama still admitted
+
+    def test_extra_allowed_accepts_iterable(self):
+        # Common operator patterns: list, tuple, set.
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        for extras in [["custom_a"], ("custom_a",), {"custom_a"}]:
+            server = VanillaBatchServer(
+                self._fake_model("custom_a"),
+                extra_allowed_model_types=extras,
+            )
+            server._check_model_type_supported()
+
+    def test_real_gpt2_fixture_passes(self, model):
+        """The fixture every other test uses must be in the default allowlist."""
+        from nnsight.modeling.hf_serve.vanilla_server import VanillaBatchServer
+        VanillaBatchServer(model, max_batch_size=2)._check_model_type_supported()
+
+
+# ------------------------------------------------------------------
 # Batcher tests
 # ------------------------------------------------------------------
 
