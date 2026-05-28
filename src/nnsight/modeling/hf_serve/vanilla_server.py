@@ -59,6 +59,12 @@ from ...intervention.errors import capture_deferred
 from ...intervention.tracing.globals import Globals
 from ..common.request_helper import NNsightRequestHelper
 
+if TYPE_CHECKING:
+    from ..language import LanguageModel
+
+
+logger = logging.getLogger(__name__)
+
 
 # HF ``config.model_type`` strings for architectures we've validated
 # compose with vanilla's batching protocol (decoder-only, returns
@@ -84,12 +90,6 @@ _VANILLA_SUPPORTED_MODEL_TYPES: frozenset = frozenset({
     "starcoder2",
     "deepseek_v2", "deepseek_v3",
 })
-
-if TYPE_CHECKING:
-    from ..language import LanguageModel
-
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -199,6 +199,15 @@ class VanillaBatchServer:
         self.request_helper = NNsightRequestHelper()
         self.token_budget = token_budget
         self.max_batch_size = max_batch_size
+        # Union the default-supported set with any operator-provided
+        # additions. Operators pass an iterable of HF ``model_type``
+        # strings they've validated; they cannot remove entries from
+        # the default (forking the module-level set is the way to do
+        # that — explicit is better than implicit subtraction).
+        self.allowed_model_types: frozenset = frozenset(
+            _VANILLA_SUPPORTED_MODEL_TYPES
+            | (set(extra_allowed_model_types) if extra_allowed_model_types else set())
+        )
         # Max seconds a single mediator's worker thread may block the
         # forward pass. Hung user intervention code (infinite loop,
         # blocking I/O) would otherwise wedge the entire batch. The
@@ -212,15 +221,6 @@ class VanillaBatchServer:
         # thread itself runs no user code, so it intentionally stays
         # unsandboxed.
         self.worker_context = worker_context
-        # Union the default-supported set with any operator-provided
-        # additions. Operators pass an iterable of HF ``model_type``
-        # strings they've validated; they cannot remove entries from
-        # the default (forking the module-level set is the way to do
-        # that — explicit is better than implicit subtraction).
-        self.allowed_model_types: frozenset = frozenset(
-            _VANILLA_SUPPORTED_MODEL_TYPES
-            | (set(extra_allowed_model_types) if extra_allowed_model_types else set())
-        )
 
         self._request_queue: Queue[VanillaRequest] = Queue()
         self._pending: List[VanillaRequest] = []
@@ -251,6 +251,7 @@ class VanillaBatchServer:
     def start(self):
         if self._thread is not None and self._thread.is_alive():
             return
+
         # Refuse to start on models we haven't validated. The CB server
         # is opt-in acceleration for hot families, not a universal
         # backend; unlisted models should use ``model.trace`` /
