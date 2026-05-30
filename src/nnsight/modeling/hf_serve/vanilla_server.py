@@ -20,24 +20,39 @@ Scheduling (each step)::
        - All decoding requests: 1 token each
        - Continuing chunked prefills: up to remaining budget
        - New prefills from pending: up to remaining budget, chunk if needed
-    3. Build inputs at ``max_batch_size`` rows, indexed by slot
+    3. Reconcile the persistent cache's rows to the active set, then
+       build inputs at ``len(active)`` dense rows (row i = i-th active)
     4. One forward pass with interleaver hooks, mutating the
        persistent cache in place
     5. Sample for decode + completed prefills; skip for partial chunks
-    6. Remove finished requests (free their slots), loop
+    6. Remove finished requests; next step's reconcile compacts the cache
 
-Slot / persistent-cache model:
-    The server owns one ``DynamicCache`` whose batch dim equals
-    ``max_batch_size``. Each request is assigned a slot index at
-    admission and holds it until finish. Each step writes only the new
-    positions into the cache — there is no per-step merge or split.
-    Inactive slots are masked out of attention via ``attention_mask=0``.
+Dense-row / persistent-cache model:
+    The server owns one ``DynamicCache`` whose batch dim equals the
+    number of *currently active* requests (dense — not padded to
+    ``max_batch_size``). A request's row is its position in
+    ``self._active``; it is not stored on the request and is recomputed
+    each step. HF grows the cache in ``T`` via ``cat`` each forward;
+    there is no per-step merge or split.
 
-    Padding still exists across slots whose ``real_seq_len`` differs
-    (HF's ``DynamicCache`` keeps a shared T across all rows), but it is
-    paid once at cache growth, not rebuilt per step. Each slot carries a
-    ``cache_mask`` recording which of its persistent-cache positions
-    hold real (vs pad) K/V — same role as before.
+    The cache's rows are reconciled to the active set only on churn
+    (admission/finish) by ``_reconcile_cache`` — a no-op in steady-state
+    decode, so the steady path pays no per-step cache copy. On churn,
+    surviving rows are copied to their new dense positions and admissions
+    get a zero row; when no survivor shares the cache it is dropped so
+    ``T`` doesn't grow unbounded across request generations.
+
+    Padding still exists across rows whose ``real_seq_len`` differs
+    (HF's ``DynamicCache`` keeps a shared ``T`` across all rows), but it
+    is paid once at cache growth, not rebuilt per step. Each request
+    carries a ``cache_mask`` recording which of its row's cache
+    positions hold real (vs pad) K/V — the invariant
+    ``len(cache_mask) == T`` is maintained every step.
+
+The server is an opt-in continuous-batching accelerator for validated
+model families (see ``_VANILLA_SUPPORTED_MODEL_TYPES`` /
+``_check_model_type_supported``), not a universal backend; unlisted
+models fall back to plain ``model.trace`` / ``model.generate``.
 """
 
 from __future__ import annotations
