@@ -150,16 +150,16 @@ The vLLM integration uses three sanctioned seams and one patch:
    batch metadata; vLLM's own `ExampleHiddenStatesConnector` already ships
    hidden states through it. The connector refills `req_map` and the slot
    table before each forward as requests enter and leave slots, runs the
-   async capture read-back, and drives cache eviction (section 6).
+   async capture read-back.
 4. **The one unsanctioned piece**: patching `Worker.load_model` to install the
    site hooks inside the compile window. About ten lines, version-pinned, and
    the reason TransformerLens pins one vLLM version. Fragility lives here and
    nowhere else.
 
-Per-batch graph-mode routing uses the dispatcher as-is: clean decode batches
-keep `FULL` graphs; if full-graph capture rejects our op set (open question,
-section 8), fast-lane batches pin to `PIECEWISE` via
-`CudagraphDispatcher.dispatch(valid_modes=...)`.
+Per-batch graph-mode routing turns out to be unnecessary: the op set survives
+`FULL` graph capture (probed, section 8), so fast-lane batches run under the
+same graphs as clean batches. `CudagraphDispatcher.dispatch(valid_modes=...)`
+remains available if a future op family breaks `FULL` capture.
 
 ## 6. KV cache policy
 
@@ -201,16 +201,24 @@ Hash equality only needs to be sound, never complete: hash-equal implies
 function-equal by construction; semantically-equal-but-differently-written
 specs miss reuse, which costs a recompute and never corrupts.
 
-**Eviction.** vLLM has no priority tiers; eviction order is free order
-(`block_pool.py:409`). But targeted immediate eviction exists: a worker-side
-connector reports `KVConnectorOutput.invalid_block_ids`, the scheduler picks
-them up (`v1/core/sched/scheduler.py:1331`) and calls
-`KVCacheManager.evict_blocks` (`kv_cache_manager.py:458`), which strips those
-blocks from the prefix-cache hash table (`block_pool.py:425`). The fast-lane
-connector reports a nonce request's blocks at finish, so private blocks are
-never reachable cache entries beyond the request's lifetime. Session close
-reports the whole cohort's blocks, so a sweep's namespace dies in one step
-instead of leaking through LRU.
+**Eviction is unnecessary.** An earlier draft planned targeted eviction of a
+finished request's salted blocks via `KVConnectorOutput.invalid_block_ids`.
+Source reading killed that: the scheduler handler (`scheduler.py:2243`) scans
+only running and async-KV-loading requests, so a finished request's blocks
+match nothing and the handler returns before its `evict_blocks` call
+(`scheduler.py:2284`). Reporting during the finishing step instead marks the
+still-running request as a KV-load failure, which fails or recomputes it per
+`kv_load_failure_policy`. The path exists for load failures, not cache
+hygiene.
+
+Nothing is lost. A nonce-salted block is unreachable: no future request can
+produce its block hash, so it can never be returned as a prefix hit. At
+request finish its ref count drops to zero and it enters the free queue
+(`block_pool.py` `free_blocks`); the next allocation that pops it strips its
+hash entry. Unreachable plus reclaim-on-demand means no correctness leak and
+no capacity cost; the only residue is dead hash-table entries until block
+reuse. Cohort (spec-hash) blocks stay matchable after session close, and by
+the purity rule a later byte-identical spec may validly reuse them.
 
 Upstream asks, both small and well-motivated by existing precedent:
 
@@ -235,19 +243,30 @@ Upstream asks, both small and well-motivated by existing precedent:
   quotes two throughput numbers: clean traffic with prefix caching,
   intervention traffic without it (or with cohort reuse where a sweep permits).
 
-## 8. Open blockers, ranked
+## 8. Probe results and remaining risks
 
-1. **The compile stack is unproven for the op set.** TransformerLens proved
-   dynamo traces a forward hook doing buffer writes at batch=1 on their pinned
-   vLLM. Nobody has proven the `req_map` gather plus `index_copy_` scatter
-   survives dynamo, then piecewise splitting, then per-bucket CUDA-graph
-   capture, on 0.19.1. Half a day of 30-line probes; gates everything. The
-   fallback (fast-lane batches pinned to piecewise mode) is survivable but
-   costs decode latency.
-2. **`invalid_block_ids` for finished requests.** The scheduler handler
-   (`scheduler.py:2143`) both evicts and marks affected running requests for
-   recompute. For a finished request it should reduce to pure eviction; that
-   claim needs a probe before it is trusted.
+The two blockers that gated the design are resolved (probed 2026-07-31 on
+vLLM 0.19.1, env `nnsight-vllm`, Qwen2.5-0.5B-Instruct, one A100):
+
+1. **The compile stack accepts the op set, including FULL graph capture.**
+   `fast-lane-probes/probe_compile_ops.py` installs the full hook (per-token
+   `req_map` gather via `index_select`, `index_copy_` scatter into a
+   persistent capture buffer, split-blend affine on the `(hidden, residual)`
+   tuple) on one decoder layer inside the `Worker.load_model` window, then
+   boots with default compilation (`FULL_AND_PIECEWISE`). Dynamo traces the
+   hook into the single compiled graph (one compile range `(1, 8192)`, no
+   graph breaks), and both graph families capture: mixed prefill-decode
+   PIECEWISE and decode FULL. Under the captured graphs, writing a steering
+   vector into an `add` slot and routing tokens to it changes generation, and
+   routing `req_map` back to the identity slot restores the baseline output
+   exactly while the steering row stays hot. Buffer contents and the gather
+   index are read live at every replay, which is per-request routing under
+   fixed graphs. The piecewise-pinning fallback in section 5 is not needed.
+2. **`invalid_block_ids` cannot evict a finished request's blocks.** Resolved
+   negatively by source reading; eviction is also unnecessary. Section 6.
+
+Remaining, ranked:
+
 3. **The per-step seam.** Slot assignments change every scheduler step, so the
    connector must refill `req_map` before each forward. The connector API
    provides the callback; whether its worker-side timing is strictly before
