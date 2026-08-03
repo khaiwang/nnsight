@@ -201,32 +201,72 @@ Hash equality only needs to be sound, never complete: hash-equal implies
 function-equal by construction; semantically-equal-but-differently-written
 specs miss reuse, which costs a recompute and never corrupts.
 
-**Eviction is unnecessary.** An earlier draft planned targeted eviction of a
-finished request's salted blocks via `KVConnectorOutput.invalid_block_ids`.
-Source reading killed that: the scheduler handler (`scheduler.py:2243`) scans
-only running and async-KV-loading requests, so a finished request's blocks
-match nothing and the handler returns before its `evict_blocks` call
-(`scheduler.py:2284`). Reporting during the finishing step instead marks the
-still-running request as a KV-load failure, which fails or recomputes it per
-`kv_load_failure_policy`. The path exists for load failures, not cache
+**Residency policy: salted blocks should be reclaimed first.** Correctness
+needs no eviction at all: a nonce-salted block is unreachable, since no future
+request can produce its block hash, so it can never be returned as a prefix
+hit. The open problem is residency. In vLLM, reclaim order and cache
+retention are the same thing: allocation pops blocks from the head of the
+free queue and strips the popped block's hash entry
+(`block_pool.py:320` `get_new_blocks` → `_maybe_evict_cached_block`), and
+freeing appends at the tail (`kv_cache_utils.py:300`), so the queue is
+strictly LRU by free time. A salted request's blocks therefore enter at the
+tail as unreachable garbage and sit *behind* the older blocks that hold the
+clean, actually-reusable shared cache. Every allocation wave pops clean
+entries at the head while the garbage survives until the queue cycles. Per
+wave of D allocations with G garbage blocks resident, head placement of the
+garbage would save min(D, G) clean entries; tail placement saves zero. Since
+every write-op request is salted, the resident-garbage fraction tracks the
+intervention share of traffic, and the effective clean-cache capacity shrinks
+by that share. This is a first-order throughput cost on the clean lane, not
 hygiene.
 
-Nothing is lost. A nonce-salted block is unreachable: no future request can
-produce its block hash, so it can never be returned as a prefix hit. At
-request finish its ref count drops to zero and it enters the free queue
-(`block_pool.py` `free_blocks`); the next allocation that pops it strips its
-hash entry. Unreachable plus reclaim-on-demand means no correctness leak and
-no capacity cost; the only residue is dead hash-table entries until block
-reuse. Cohort (spec-hash) blocks stay matchable after session close, and by
-the purity rule a later byte-identical spec may validly reuse them.
+vLLM already applies the underlying principle one level down: a freed
+request's blocks are deliberately reversed
+(`single_type_kv_cache_manager.py:288`) so tail-of-chain blocks, the least
+likely to be re-hit, are reclaimed first. Evict-first placement for salted
+blocks is the same principle at request granularity, for blocks that are
+provably never reusable.
 
-Upstream asks, both small and well-motivated by existing precedent:
+Two paths that do not work, so nothing rediscovers them:
 
-- `skip_writing_prefix_cache`, symmetric to the existing read-side flag, so
-  nonce blocks never enter the hash table at all;
-- (lower priority) per-request partial-hit cap, which would let a
-  position-scoped write reuse the clean prefix strictly before its first
-  affected position. Today salting is all-or-nothing from block 0.
+- `KVConnectorOutput.invalid_block_ids` cannot do it. The scheduler handler
+  (`scheduler.py:2243`) scans only running and async-KV-loading requests, so
+  a finished request's blocks match nothing and the handler returns before
+  its `evict_blocks` call (`scheduler.py:2284`); reporting during the
+  finishing step instead marks the still-running request as a KV-load
+  failure, which fails or recomputes it per `kv_load_failure_policy`. The
+  path exists for load-failure recovery. And even where it fires,
+  `BlockPool.evict_blocks` (`block_pool.py:425`) only removes hash-table
+  entries; it never moves a block in the free queue, so it operates on
+  reachability, which salting already handles, and not on residency.
+- `skip_writing_prefix_cache` (a symmetric write-side twin of the existing
+  read flag) would keep nonce entries out of the hash table, which is
+  cosmetic: a popped garbage block simply has no entry to strip. Queue
+  position, and therefore the clean-cache displacement, is unchanged.
+
+The primary upstream ask is the residency one: an evict-first free, i.e. a
+per-request flag on the free path that inserts the request's blocks at the
+head of the free queue instead of the tail. The free queue is a doubly-linked
+list built for O(1) splicing anywhere (`kv_cache_utils.py:158`; `remove`
+exists precisely for mid-queue extraction), so head insertion is symmetric to
+the existing `append_n` and a few lines. Precedent is already in the API:
+`free_blocks` documents its argument as "ordered by their eviction priority"
+within a call; this extends the same contract across requests. Until it
+lands, either accept the displacement and quantify it (section 9), or add a
+second small scheduler-side patch next to `load_model` that splices a tagged
+request's blocks to the queue head at free time.
+
+Cohort (spec-hash) blocks keep normal tail placement while their session is
+live, since byte-identical specs may validly reuse them under the purity
+rule; at session close they become garbage like nonce blocks and take the
+evict-first path.
+
+Remaining upstream asks, lower priority:
+
+- `skip_writing_prefix_cache` for hash-table hygiene (cosmetic, above);
+- a per-request partial-hit cap, which would let a position-scoped write
+  reuse the clean prefix strictly before its first affected position. Today
+  salting is all-or-nothing from block 0.
 
 ## 7. Scope limits (by construction, not bugs)
 
@@ -263,7 +303,11 @@ vLLM 0.19.1, env `nnsight-vllm`, Qwen2.5-0.5B-Instruct, one A100):
    index are read live at every replay, which is per-request routing under
    fixed graphs. The piecewise-pinning fallback in section 5 is not needed.
 2. **`invalid_block_ids` cannot evict a finished request's blocks.** Resolved
-   negatively by source reading; eviction is also unnecessary. Section 6.
+   negatively by source reading; it also addresses the wrong axis
+   (reachability, which salting already handles) rather than the real one
+   (residency). The residency policy and its upstream ask are in section 6;
+   until the evict-first free exists, salted traffic displaces clean cache
+   under LRU, and section 9 measures that displacement.
 
 Remaining, ranked:
 
@@ -290,7 +334,12 @@ Reuse the nnbench machinery (`/disk/u/zikai/interp-serve-bench`):
 - **Cache policy**: dedicated probes for each row of the section 6 table,
   including the poisoning cases (write KV must never be observable from a
   clean request; cohort reuse must be bit-identical to cold compute up to
-  batch-composition kernel noise).
+  batch-composition kernel noise). Plus the residency displacement: run mixed
+  clean/salted traffic at fixed pool size, sweep the intervention share, and
+  measure clean-lane prefix-hit rate against a clean-only baseline. The gap
+  quantifies the LRU displacement from section 6 and is the evidence for the
+  evict-first upstream PR; rerun with the evict-first patch to show the hit
+  rate recover.
 - **Performance**: a fast-lane column in the perf microbench
   (`isb/perf/systems/`), head-to-head with pure vLLM, vllm-lens, vllm-hook,
   and general-lane nnsight on read/steer. The headline number is overhead vs
