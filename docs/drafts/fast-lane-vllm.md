@@ -7,10 +7,11 @@ date: 2026-07-30
 # Fast-lane nnsight-vllm
 
 A deployment mode for nnsight's vLLM serving in which the deployer declares the
-intervention workload up front (which sites, which operation families) and in
-exchange keeps every engine optimization: CUDA graphs, fused kernels, prefix
-caching, continuous batching. Implemented plugin-style against vLLM's public
-extension points, with no fork and one small documented monkey-patch.
+intervention workload up front (which sites, which operation families). With
+the workload declared, every engine optimization stays enabled: CUDA graphs,
+fused kernels, prefix caching, continuous batching. Implemented as a plugin
+against vLLM's public extension points, with no fork and one small documented
+monkey-patch.
 
 All vLLM citations below refer to vLLM 0.19.1 (the `nnsight-vllm` env) and
 were verified in its source.
@@ -22,22 +23,23 @@ request and executed interleaved with the forward pass. That expressivity
 requires `enforce_eager` (arbitrary Python cannot run inside a captured CUDA
 graph) and creates the code-shipping sandboxing problem.
 
-The fast lane is the opposite trade, made explicit at deploy time:
+The fast lane restricts the intervention workload at deploy time and keeps
+the engine optimizations:
 
-- The deployer boots the engine with a **menu**: a set of (site, op-family)
-  pairs. Sites are post-all-reduce module boundaries (per-layer block output,
-  attention output, MLP output, embedding, final norm, logits). Op families are
-  `read` (capture) and the affine writes (`ablate`, `scale`, `steer`/add,
-  `patch`/set), optionally position-scoped.
-- Requests select from the menu and fill in parameters (vector ids, scales,
-  layer subsets, positions). Nothing outside the menu runs; a non-conforming
-  trace is rejected with "not fast-lane expressible" or routed to a
-  general-lane instance.
+- The deployer boots the engine with an **allowlist**: a set of
+  (site, op-family) pairs. Sites are post-all-reduce module boundaries
+  (per-layer block output, attention output, MLP output, embedding, final
+  norm, logits). Op families are `read` (capture) and the affine writes
+  (`ablate`, `scale`, `steer`/add, `patch`/set), optionally position-scoped.
+- Requests select from the allowlist and fill in parameters (vector ids,
+  scales, layer subsets, positions). Nothing outside the allowlist runs; a
+  non-conforming trace is rejected with "not fast-lane expressible" or routed
+  to a general-lane instance.
 - Requests carry only data (spec dicts and tensor ids), so there is nothing
   to sandbox.
 
 The supported feature set is deliberately as narrow as vllm-lens or
-TransformerLens's v4 vLLM driver. The value over those systems is keeping
+TransformerLens's v4 vLLM driver. What this design adds over those systems is
 per-request semantics under continuous batching and multi-token generation,
 which neither of them has.
 
@@ -50,8 +52,8 @@ Three systems were analyzed for this design (see the comparison work of
 on their `dev-4.x` branch):
 
 - The install window: forward hooks registered after weight load and before
-  `compile_or_warm_up_model` get traced by dynamo into the compiled graph
-  (their `plugin.py` patches `Worker.load_model` for exactly this window).
+  `compile_or_warm_up_model` are traced by dynamo into the compiled graph
+  (their `plugin.py` patches `Worker.load_model` for this window).
 - Buffer-content swap: the compiled graph holds references to fixed-address
   scale/bias/capture tensors; semantics change between forwards by writing
   buffer contents over RPC, with no recompilation. Identity contents make
@@ -64,7 +66,7 @@ on their `dev-4.x` branch):
 
 - `req_map: [total_tokens] -> request_slot` gathers per-request mask rows to
   per-token values, so different requests in one batched forward carry
-  different interventions with zero control flow in the hot path.
+  different interventions with no control flow in the hot path.
 - Masks indexed `[site, request_slot, hidden]` persist across decode steps, so
   steered generation works and prefill/decode share one code path.
 - Capture via `index_copy_` into flat pre-allocated buffers with precomputed
@@ -74,23 +76,24 @@ on their `dev-4.x` branch):
 
 **nnsight**: the client API and the wire format. A restricted compiler pattern-matches
 a normal trace body into a spec (section 4). `SamplingParams.extra_args` is the
-proven per-request channel to the workers (the general lane already ships code
-through it; the fast lane ships spec dicts).
+existing per-request channel to the workers (the general lane already sends
+code through it; the fast lane sends spec dicts).
 
 ## 3. Deployment model
 
 ```python
 # deployer, at boot
-menu = FastLaneMenu(
+allowlist = FastLaneAllowlist(
     sites=["layers.{i}.output", "layers.{i}.mlp.output", "logits"],
     ops=["read", "steer", "ablate", "patch"],
     layers=range(0, 32),
     max_running_requests=256,
 )
-serve(model="meta-llama/Llama-3.1-8B", fast_lane=menu, tensor_parallel_size=2)
+serve(model="meta-llama/Llama-3.1-8B", fast_lane=allowlist,
+      tensor_parallel_size=2)
 ```
 
-Boot allocates, per site in the menu:
+Boot allocates, per site in the allowlist:
 
 - a capture buffer `[max_tokens_slot, hidden]` (flat, `index_copy_` target),
 - mask buffers `scale`/`add` shaped `[n_sites, max_running_requests, hidden]`,
@@ -114,7 +117,7 @@ with model.trace(prompt, fast_lane=True):
     model.layers[8].output += 4.0 * steer_vec  # -> steer @ layers.8.output
 ```
 
-Pattern-matching is exact and closed: `.save()` on a menu site, `+=`, `*=`,
+Pattern-matching is exact and closed: `.save()` on an allowlist site, `+=`, `*=`,
 `[:] =` with a constant or registered vector, position slicing. Anything else
 (computed values, conditionals, `.source`, gradients, cross-invoke reads)
 fails at compile time with the reason, before submission.
@@ -125,8 +128,8 @@ spec hash (section 6).
 
 ## 5. Execution mechanism
 
-In-graph, each menu site runs two fixed data-driven ops, following
-mini-sglang:
+Inside the graph, each allowlist site runs two fixed data-driven ops,
+following mini-sglang:
 
 ```python
 # inserted at each site, always executes, identity by default
@@ -134,9 +137,10 @@ observe(x, site_idx, capture_buf, obs_mask, req_map, offsets)   # index_copy_
 x = x * scale[site_idx, req_map] + add[site_idx, req_map]       # blend
 ```
 
-Fused-residual families need the split-blend form (`scale` on both halves,
-`add` on the delta half), which is algebraically the full-hidden-state affine
-without materializing the sum.
+Fused-residual families need the split-blend form (`scale` applied to both
+tensors of the (hidden, residual) pair, `add` applied to the hidden tensor),
+which equals the affine on the full hidden state without materializing the
+sum.
 
 The vLLM integration uses three supported extension points and one patch:
 
@@ -145,21 +149,22 @@ The vLLM integration uses three supported extension points and one patch:
 2. **`worker_extension_cls`** for the RPC surface: upload vectors, set specs,
    read capture buffers, reset. TransformerLens's `tl_*` worker extension is
    the template.
-3. **The KV-connector API** for per-step host code and tensor shipping.
-   Connectors get scheduler-side and worker-side callbacks every step with
-   batch metadata; vLLM's own `ExampleHiddenStatesConnector` already ships
-   hidden states through it. The connector refills `req_map` and the slot
-   table before each forward as requests enter and leave slots, runs the
-   async capture read-back.
+3. **The KV-connector API** for per-step host code and tensor transfer.
+   Connectors receive scheduler-side and worker-side callbacks every step
+   with batch metadata; vLLM's own `ExampleHiddenStatesConnector` already
+   transfers hidden states through it. The connector refills `req_map` and
+   the slot table before each forward as requests enter and leave slots, and
+   runs the async capture read-back.
 4. **The one unsupported piece**: patching `Worker.load_model` to install the
    site hooks inside the compile window. About ten lines, version-pinned;
    this is why TransformerLens pins one vLLM version, and it is the only
    version-dependent part of the integration.
 
-Per-batch graph-mode routing is unnecessary: the op set survives
+Per-batch graph-mode routing is unnecessary: the op set passes
 `FULL` graph capture (probed, section 8), so fast-lane batches run under the
-same graphs as clean batches. `CudagraphDispatcher.dispatch(valid_modes=...)`
-remains available if a future op family breaks `FULL` capture.
+same graphs as clean (no-intervention) batches.
+`CudagraphDispatcher.dispatch(valid_modes=...)` remains available if a future
+op family fails `FULL` capture.
 
 ## 6. KV cache policy
 
@@ -185,8 +190,9 @@ Mechanism citations, verified in source:
   as our reads: a read that is only complete if the compute runs.
 - `cache_salt` enters the block hash at block 0 only
   (`v1/core/kv_cache_utils.py:518`) and propagates through the chained parent
-  hashes, so it namespaces the entire prefix chain. Prompt matching inside a
-  namespace stays vLLM's job, per block; the salt never needs to know prompts.
+  hashes, so it namespaces the entire prefix chain. vLLM still performs
+  prompt matching inside a namespace, per block; the salt is independent of
+  prompt content.
 
 Cohort reuse conditions (all statically checkable by the spec compiler):
 
@@ -194,8 +200,8 @@ Cohort reuse conditions (all statically checkable by the spec compiler):
    content-addressed id;
 2. the spec has no read op over the prompt region (a hit would silently
    truncate captures);
-3. position-scoped masks key on absolute position, so the boundary token vLLM
-   always recomputes behaves identically.
+3. position-scoped masks are keyed by absolute position, so the boundary
+   token that vLLM always recomputes is processed identically.
 
 Hash equality needs to be sound and does not need to be complete: hash-equal implies
 function-equal by construction; semantically-equal-but-differently-written
@@ -204,15 +210,15 @@ specs miss reuse, which costs a recompute and never corrupts.
 **Residency policy: salted blocks should be reclaimed first.** Correctness
 requires no eviction: a nonce-salted block is unreachable, since no future
 request can produce its block hash, so it can never be returned as a prefix
-hit. The open problem is residency. In vLLM, reclaim order and cache
-retention are the same thing: allocation pops blocks from the head of the
-free queue and strips the popped block's hash entry
+hit. The open problem is residency. In vLLM, reclaim order determines cache
+retention: allocation pops blocks from the head of the
+free queue and removes the popped block's hash entry
 (`block_pool.py:320` `get_new_blocks` → `_maybe_evict_cached_block`), and
 freeing appends at the tail (`kv_cache_utils.py:300`), so the queue is
 strictly LRU by free time. A salted request's blocks therefore enter at the
 tail as unreachable garbage and sit behind the older blocks that hold the
 clean shared cache. Allocations pop clean entries from the head while the
-garbage survives until the queue cycles around to it. For D consecutive
+garbage remains until the queue reaches it. For D consecutive
 allocations with G garbage blocks resident, head placement of the garbage
 saves min(D, G) clean entries; tail placement saves zero. Since every
 write-op request is salted, the resident-garbage fraction tracks the
@@ -234,21 +240,21 @@ Two existing mechanisms do not implement this policy:
   returns before its `evict_blocks` call (`scheduler.py:2284`). Reporting
   during the finishing step marks the still-running request as a KV-load
   failure, which fails or recomputes it per `kv_load_failure_policy`. The
-  path exists for load-failure recovery. Where it does fire,
+  path exists for load-failure recovery. When it runs,
   `BlockPool.evict_blocks` (`block_pool.py:425`) removes hash-table entries
   and never moves a block in the free queue; salting already makes those
   entries unmatchable, so the displacement problem remains.
 - `skip_writing_prefix_cache` (a write-side counterpart of the existing read
   flag) would keep nonce entries out of the hash table. A popped garbage
-  block then has no entry to strip; queue position, and with it the
+  block then has no entry to remove; queue position, and with it the
   clean-cache displacement, is unchanged.
 
 The primary upstream proposal is the residency change: an evict-first free,
 a per-request flag on the free path that inserts the request's blocks at the
 head of the free queue instead of the tail. The free queue is a doubly-linked
 list that supports O(1) splicing at any position (`kv_cache_utils.py:158`;
-`remove` performs mid-queue extraction), so head insertion mirrors the
-existing `append_n` and takes a few lines. The API already contains the
+`remove` performs mid-queue extraction), so head insertion is the counterpart
+of the existing `append_n` and takes a few lines. The API already contains the
 precedent: `free_blocks` documents its argument as "ordered by their eviction
 priority" within a call; this extends the same contract across requests.
 Until it is merged, either accept the displacement and quantify it
@@ -256,9 +262,9 @@ Until it is merged, either accept the displacement and quantify it
 that splices a tagged request's blocks to the queue head at free time.
 
 Cohort (spec-hash) blocks keep normal tail placement while their session is
-live, since byte-identical specs may validly reuse them under the reuse rule
+open, since byte-identical specs may validly reuse them under the reuse rule
 at the top of this section; at session close they become garbage like nonce
-blocks and take the evict-first path.
+blocks and are freed evict-first.
 
 Lower-priority upstream proposals:
 
@@ -279,7 +285,7 @@ Lower-priority upstream proposals:
 - No gradients: vLLM workers run under inference mode.
 - Speculative decoding is out of scope for v1; draft-token invalidation makes
   per-step capture semantics ambiguous.
-- Intervention traffic inherently forfeits clean-pool prefix reuse. The SLA
+- Intervention traffic cannot reuse clean-pool prefixes (section 6). The SLA
   quotes two throughput numbers: clean traffic with prefix caching,
   intervention traffic without it (or with cohort reuse where a sweep permits).
 
@@ -295,7 +301,7 @@ vLLM 0.19.1, env `nnsight-vllm`, Qwen2.5-0.5B-Instruct, one A100):
    tuple) on one decoder layer inside the `Worker.load_model` window, then
    boots with default compilation (`FULL_AND_PIECEWISE`). Dynamo traces the
    hook into the single compiled graph (one compile range `(1, 8192)`, no
-   graph breaks), and both graph families capture: mixed prefill-decode
+   graph breaks), and both graph families are captured: mixed prefill-decode
    PIECEWISE and decode FULL. Under the captured graphs, writing a steering
    vector into an `add` slot and routing tokens to it changes generation, and
    routing `req_map` back to the identity slot restores the baseline output
@@ -311,8 +317,8 @@ vLLM 0.19.1, env `nnsight-vllm`, Qwen2.5-0.5B-Instruct, one A100):
 
 Remaining, ranked:
 
-3. **Per-step slot updates.** Slot assignments change every scheduler step, so the
-   connector must refill `req_map` before each forward. The connector API
+3. **Per-step slot updates.** Slot assignments change every scheduler step,
+   so the connector must refill `req_map` before each forward. The connector API
    provides the callback; whether its worker-side timing is strictly before
    the forward on every executor topology needs verification.
 4. **Read-back at throughput.** Layers x tokens x hidden per request per step
@@ -324,14 +330,14 @@ Remaining, ranked:
 
 ## 9. Validation plan
 
-Reuse the nnbench machinery (`/disk/u/zikai/interp-serve-bench`):
+Reuse the nnbench infrastructure (`/disk/u/zikai/interp-serve-bench`):
 
 - **Correctness**: oracle-score fast-lane cells against the HF control per
   family (top-1 agreement + total-variation), with the effect-size guard on
-  the control so a silent no-op cannot pass trivially. Add the
-  TransformerLens-style parity discipline for activations: fp32 boots to
-  isolate mapping bugs from kernel noise, scale-aware tolerance bands with a
-  measured discrimination margin.
+  the control so a silent no-op cannot pass trivially. Add
+  TransformerLens-style activation parity checks: fp32 boots to isolate
+  mapping bugs from kernel noise, scale-aware tolerance bands with a measured
+  discrimination margin.
 - **Cache policy**: dedicated probes for each row of the section 6 table,
   including the poisoning cases (write KV must never be observable from a
   clean request; cohort reuse must be bit-identical to cold compute up to
