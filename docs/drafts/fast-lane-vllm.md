@@ -10,9 +10,10 @@ A deployment mode for nnsight's vLLM serving in which the deployer declares the
 intervention workload up front (which sites, which operation families). With
 the workload declared, every engine optimization stays enabled: CUDA graphs,
 fused kernels, prefix caching, continuous batching. Implemented against
-vLLM's supported extension points, with no fork and no monkey-patch; the one
-fragile piece is reliance on an undocumented boot-ordering contract
-(section 5).
+vLLM's supported extension points, with no fork, no monkey-patch, and no
+version pin; the one fragile piece, reliance on an undocumented
+boot-ordering contract, is verified by a self-check at every boot
+(sections 5 and 8).
 
 All vLLM citations below refer to vLLM 0.19.1 (the `nnsight-vllm` env) and
 were verified in its source.
@@ -172,7 +173,8 @@ point relies on, which vLLM does not document: `load_model` finishes before
 the first forward, the first forward triggers the single dynamo trace, dynamo
 traces module forward hooks into the graph, and fixed buffer addresses stay
 visible to captured graphs. A change to any of these produces silent no-op
-interventions, so the hook-install module carries a vLLM version assertion
+interventions. vLLM is not version-pinned; instead, boot verifies the
+contract directly with a self-check and refuses to serve if it fails
 (section 8).
 
 Per-batch graph-mode routing is unnecessary: the op set passes
@@ -343,9 +345,20 @@ Remaining, ranked:
 5. **The compile-window contract is undocumented.** The `worker_cls`
    subclass is supported configuration; the ordering and tracing behavior it
    relies on (section 5) can change across vLLM versions, and a change
-   produces silent no-ops. Accepted cost; keep the hook install in one
-   module with a version assertion so a vLLM version bump fails at boot with
-   a clear error.
+   produces silent no-ops. vLLM stays unpinned; the mitigation is a boot-time
+   self-check that verifies the contract end-to-end after graph capture,
+   before the server accepts traffic: one internal canary request at one
+   allowlist site runs a read (the capture buffer must contain the site
+   activations) and a write (a sentinel steering vector must change the
+   logits; resetting it must restore them bit-exactly), covering both graph
+   families (prefill PIECEWISE, decode FULL). Any mismatch raises at boot
+   with the failing contract point named. The compile probe (section 8,
+   item 1) is this check; the self-check is its productized form. The
+   remaining failure modes are already loud: a renamed or resignatured
+   `Worker` API breaks the subclass at import, and a `load_model` rename
+   leaves the hooks uninstalled, which the canary catches. Once the
+   self-check passes, the graphs are fixed for the process lifetime, so a
+   per-boot check covers all serving.
 
 ## 9. Validation plan
 
