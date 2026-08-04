@@ -9,9 +9,10 @@ date: 2026-07-30
 A deployment mode for nnsight's vLLM serving in which the deployer declares the
 intervention workload up front (which sites, which operation families). With
 the workload declared, every engine optimization stays enabled: CUDA graphs,
-fused kernels, prefix caching, continuous batching. Implemented as a plugin
-against vLLM's public extension points, with no fork and one small documented
-monkey-patch.
+fused kernels, prefix caching, continuous batching. Implemented against
+vLLM's supported extension points, with no fork and no monkey-patch; the one
+fragile piece is reliance on an undocumented boot-ordering contract
+(section 5).
 
 All vLLM citations below refer to vLLM 0.19.1 (the `nnsight-vllm` env) and
 were verified in its source.
@@ -142,7 +143,8 @@ tensors of the (hidden, residual) pair, `add` applied to the hidden tensor),
 which equals the affine on the full hidden state without materializing the
 sum.
 
-The vLLM integration uses three supported extension points and one patch:
+The vLLM integration uses four extension points, all supported engine
+configuration:
 
 1. **Entry-point plugin** (`vllm.general_plugins`) for registration, as
    vllm-lens does.
@@ -155,10 +157,23 @@ The vLLM integration uses three supported extension points and one patch:
    transfers hidden states through it. The connector refills `req_map` and
    the slot table before each forward as requests enter and leave slots, and
    runs the async capture read-back.
-4. **The one unsupported piece**: patching `Worker.load_model` to install the
-   site hooks inside the compile window. About ten lines, version-pinned;
-   this is why TransformerLens pins one vLLM version, and it is the only
-   version-dependent part of the integration.
+4. **`worker_cls`** (`config/parallel.py:226`) for the compile-window hook
+   install: a `Worker` subclass whose `load_model` calls the base
+   implementation and then installs the site hooks, before the first forward
+   triggers the dynamo trace. nnsight's general lane already runs its own
+   worker through this argument (`NNsightGPUWorker`), so the fast lane
+   extends an existing subclass. TransformerLens reaches the same window by
+   monkey-patching `Worker.load_model` from its plugin because it does not
+   control engine construction; the serve path here does, so the subclass
+   suffices.
+
+The version-dependent part of the integration is the contract the fourth
+point relies on, which vLLM does not document: `load_model` finishes before
+the first forward, the first forward triggers the single dynamo trace, dynamo
+traces module forward hooks into the graph, and fixed buffer addresses stay
+visible to captured graphs. A change to any of these produces silent no-op
+interventions, so the hook-install module carries a vLLM version assertion
+(section 8).
 
 Per-batch graph-mode routing is unnecessary: the op set passes
 `FULL` graph capture (probed, section 8), so fast-lane batches run under the
@@ -258,8 +273,9 @@ of the existing `append_n` and takes a few lines. The API already contains the
 precedent: `free_blocks` documents its argument as "ordered by their eviction
 priority" within a call; this extends the same contract across requests.
 Until it is merged, either accept the displacement and quantify it
-(section 9), or add a second small scheduler-side patch next to `load_model`
-that splices a tagged request's blocks to the queue head at free time.
+(section 9), or splice a tagged request's blocks to the queue head at free
+time from a scheduler subclass (`scheduler_cls`, `config/scheduler.py:126`,
+is a supported engine argument like `worker_cls`).
 
 Cohort (spec-hash) blocks keep normal tail placement while their session is
 open, since byte-identical specs may validly reuse them under the reuse rule
@@ -324,9 +340,12 @@ Remaining, ranked:
 4. **Read-back at throughput.** Layers x tokens x hidden per request per step
    over D2H without stalling the engine loop. Mini-sglang's ping-pong pipeline
    is the template; most of the remaining engineering effort is here.
-5. **The `load_model` patch is version-pinned.** Accepted cost; isolate it in
-   one module with a version assertion so a vLLM version bump fails at boot
-   with a clear error.
+5. **The compile-window contract is undocumented.** The `worker_cls`
+   subclass is supported configuration; the ordering and tracing behavior it
+   relies on (section 5) can change across vLLM versions, and a change
+   produces silent no-ops. Accepted cost; keep the hook install in one
+   module with a version assertion so a vLLM version bump fails at boot with
+   a clear error.
 
 ## 9. Validation plan
 
