@@ -1,36 +1,38 @@
 ---
-title: "Fast-lane vLLM for NDIF batch processing (summary)"
+title: "Fast-lane vLLM (section draft for the NDIF batch-processing design)"
 status: draft
 date: 2026-08-04
 ---
 
-# Fast-lane vLLM in NDIF batch mode
+# Fast-lane vLLM
 
-Companion to [fast-lane-vllm.md](fast-lane-vllm.md), which holds the full
-design: execution mechanism, KV cache policy, probe results, validation plan.
-This summary describes what the fast lane runs and how batch users reach it.
+Section draft for the batch-processing design's "Fast-lane vLLM" heading.
+The full fast-lane design (execution mechanism, KV cache policy, probe
+results, validation plan) is in [fast-lane-vllm.md](fast-lane-vllm.md).
 
-## Fit with batch processing
+## What it is
 
-NDIF batch mode groups submitted jobs into buckets keyed by (model, workload
-class) and boots one engine per bucket when the bucket justifies a startup.
-The fast lane is the vLLM deployment mode for buckets whose workload class is
-one of the declared intervention classes: the bucket tag maps directly to the
-fast lane's **allowlist**, the set of (site, op-family) pairs the engine
-compiles in at boot. Batch mode removes the main cost of boot-time
-declaration: the whole workload is known before the engine starts, so the
-allowlist is derived from the bucket contents and users declare nothing.
+vLLM's optimizations (CUDA graphs, torch.compile, fused kernels, prefix
+caching, continuous batching) exclude arbitrary per-request hooks: no Python
+runs inside a captured graph. Interventions that are declared before the
+engine boots can instead be compiled into the graph. The fast lane is that
+deployment mode: the engine boots with an **allowlist** of (site,
+op-family) pairs, the intervention ops are compiled in as identity
+operations, and each request activates them with its own parameters. All
+engine optimizations stay enabled. Per-request semantics under continuous
+batching and multi-token generation is what this adds over vllm-hooks,
+vllm-lens, and TransformerLens's vLLM driver, which share the compile-time
+approach but apply one intervention globally per forward.
 
-With the allowlist compiled in, the engine keeps every vLLM optimization:
-CUDA graphs, torch.compile, fused kernels, prefix caching, continuous
-batching. The general lane (arbitrary per-request Python under
-`enforce_eager`) stays available as its own bucket class for jobs the fast
-lane cannot express.
+Batch processing supplies the allowlist naturally: the workload of a batch
+is known before the engine starts. Batch mode does not depend on the fast
+lane; jobs whose workload the fast lane cannot express run on the general
+lane (arbitrary per-request Python under `enforce_eager`), on transformers,
+at general-lane cost.
 
 ## Expected workloads
 
-Fast-lane expressible, and therefore batchable under full engine
-optimization:
+Fast-lane expressible:
 
 - **Activation capture** at module boundaries: per-layer block output,
   attention output, MLP output, embedding, final norm, logits. Covers logit
@@ -40,86 +42,55 @@ optimization:
   (add a vector), `patch` (set to a stored tensor), optionally
   position-scoped. Covers steering sweeps, zero and mean ablation, and
   activation patching with precomputed donor activations.
-- **Per-request parameters under continuous batching**: each request in the
-  batch selects its own vectors, scales, layer subsets, and positions.
-  Interventions persist across decode steps, so steered multi-token
-  generation works.
+- **Per-request parameters**: each request in a continuous batch selects its
+  own vectors, scales, layer subsets, and positions. Interventions persist
+  across decode steps, so steered multi-token generation works.
 - **Sweeps**: many requests sharing one spec (a vector grid crossed with a
   prompt dataset). Requests with byte-identical specs reuse KV across the
   sweep.
 
-Classified to a general-lane bucket at submission:
+Requiring the general lane:
 
 - computed interventions (read a value, apply a function, write the result),
 - gradients and backward passes,
 - `.source` access (operations inside a module's forward),
 - cross-invoke reads and any other arbitrary Python.
 
-Scope limit inherited from vLLM itself: attention patterns, per-head values,
-and anything inside fused kernels are unobservable in every vLLM-based
-system, in both lanes.
+Scope limit in both lanes: attention patterns, per-head values, and anything
+inside fused kernels are unobservable in every vLLM-based system.
 
 ## Interface
 
-Both submission paths from the batch-processing design are served by one
-classifier.
-
-**Batch script path.** The user designates dataset, model, and config, and
-writes the interp function as a normal restricted nnsight trace (API sketch,
-names not final):
+The deployer (here, NDIF when it brings up the instance) passes the
+allowlist at boot. Users write the same restricted nnsight trace in either
+submission path:
 
 ```python
-job = ndif.batch(model="meta-llama/Llama-3.1-405B", dataset=prompts)
-
-@job.trace
-def interp(model, prompt):
+with model.trace(prompt, fast_lane=True):
     h = model.layers[40].output.save()
     model.layers[40].output += 4.0 * steer_vec
-
-handle = job.submit()   # returns a results handle immediately
 ```
 
-**Normal path with classification.** A job submitted through the normal
-interface is compiled the same way; if it is fast-lane expressible the user
-is told it entered the batch-processing list and which bucket.
+A client-side compiler pattern-matches the trace body into a data-only spec
+(`{op, site, positions?, param_ref?}` entries; vectors are uploaded once and
+referenced by content hash). The match is exact and closed: a trace that
+does not match fails at submission with the specific construct named (for
+example "a computed intervention at layers.40"), which is also the signal
+for routing that job to the general lane. Only spec dicts and tensor ids
+cross the wire, so there is no user code to sandbox on the fast lane.
 
-At submission, the client-side compiler pattern-matches the trace body into
-a data-only spec (`{op, site, positions?, param_ref?}` entries plus uploaded
-vectors referenced by content hash). Three outcomes:
+Saved values come back under their trace variable names (`h` above), plus
+generated tokens. Capture volume is layers times tokens times hidden per
+request, which fits the store-then-download result path.
 
-- expressible: the job enters the fast-lane bucket for its (model,
-  allowlist) tag, carrying the compiled spec;
-- expressible by the general lane only: the job enters a general-lane
-  bucket, and the user is told which construct forced that (for example "a
-  computed intervention at layers.40");
-- malformed: rejected at submission with the reason.
+## Properties relevant to batch operation
 
-Classification is static and happens before anything is queued, so buckets
-stay homogeneous and the startup-estimation model can size a bucket from
-spec-known cost (sites, layers, positions, dataset length) without running
-anything.
-
-Results are written to the batch result store keyed by the handle: saved
-activations under their trace variable names (`h` above), generated tokens,
-and per-request status. Capture volume is layers times tokens times hidden
-per request, which is the reason results are stored for download.
-
-## Operational properties relevant to NDIF
-
-- **Startup amortization includes compile.** Boot pays weight load, dynamo
-  trace, and CUDA-graph capture once per bucket; every job in the batch runs
-  on the captured graphs.
-- **No vLLM version pin.** After graph capture and before the batch is
-  consumed, the engine runs a self-check (a canary read must fill the
-  capture buffer, a canary steer must change the logits and restore
-  bit-exactly on reset). A vLLM upgrade that breaks the compile-window
-  contract fails at boot; it never silently corrupts a batch.
-- **Two throughput numbers for cost modeling.** Clean traffic runs with
-  prefix caching; intervention traffic runs without clean-prefix reuse,
-  except sweep cohorts, which reuse KV among byte-identical specs. The KV
-  policy is applied automatically per request type.
-- **Metering unit for the cost strategy.** A fast-lane job's cost is
-  computable at submission from its spec and dataset size, and the spec hash
-  identifies repeated workloads. Fast-lane batch jobs are also cheaper to
-  serve than general-lane jobs at equal workload, so pricing that follows
-  serving cost makes batch mode the cheapest place for simple workloads.
+- Boot pays weight load, dynamo trace, and CUDA-graph capture once;
+  everything after runs on the captured graphs.
+- No vLLM version pin: after graph capture the engine self-checks that
+  interventions are live (a canary read must fill the capture buffer, a
+  canary steer must change the logits and restore bit-exactly on reset). A
+  vLLM upgrade that breaks the compile-time contract fails at boot; it
+  never silently corrupts a batch.
+- A fast-lane job's compute cost is computable from its spec and dataset
+  size at submission, since specs are static data.
