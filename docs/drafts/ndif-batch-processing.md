@@ -24,18 +24,50 @@ undecided).
 
 ## User interface
 
-Two submission paths:
+Two submission options (pending design):
 
-1. **Batch script.** As on slurm: the user designates dataset, model, and
+1. **Batch script.** The user designates dataset, model, and
    config, writes the interp functions, and submits. Submission returns a
    results handle immediately; the user polls or waits on it. Datasets are
-   referenced (not uploaded) and pulled at run time.
+   referenced (not uploaded) and pulled at run time. Sketch (names not
+   final):
+
+   ```python
+   import nnsight
+
+   job = nnsight.batch(
+       model="meta-llama/Llama-3.1-405B",
+       dataset="hf://my-org/prompts",      # referenced, pulled at run time
+       config={"max_new_tokens": 16},
+   )
+
+   @job.trace
+   def interp(model, prompt):
+       h = model.layers[40].output.save()
+       model.layers[40].output += 4.0 * steer_vec
+
+   handle = job.submit()     # validated here (dry run), then bucketed
+   handle.status()           # queued (bucket fill) / scheduled / running / done
+   results = handle.download()   # after completion; skipped requests reported
+   ```
+
 2. **Normal path with notification.** A job submitted through the normal
    interface is routed to batch processing when its model requires it; the
    classifier is model-based (size, and whether the model is labeled
    hot-swappable). Routing happens only for models and workloads where
    batch is the only serving option, so it is a notification: the user is
-   told the job entered the batch queue and which bucket.
+   told the job entered the batch queue and which bucket. Sketch:
+
+   ```python
+   model = nnsight.TransformersModel("meta-llama/Llama-3.1-405B")
+
+   with model.trace(prompt, remote=True, blocking=False) as tracer:
+       h = model.layers[40].output.save()
+
+   # submission notice: model is batch-only (not hot-swappable);
+   # job routed to batch queue, bucket (llama-3.1-405B, general)
+   handle = tracer.handle    # same handle type as the batch-script path
+   ```
 
 ### Submission validation (dry run)
 
