@@ -39,7 +39,7 @@ top1 = logits.argmax(-1).item()
 |---|---|
 | read `.output`, `.input`, `.inputs` | the value is pulled from the owning stage when the block uses it; `.save()` alone moves nothing, the owner's copy is what comes back |
 | write `.output`, `.input`, `.skip()` | absorbed here, applied on the owning stage |
-| `module.param("weight")` | the parameter is pulled from the owning stage's module and returned as a tensor here, each call afresh |
+| `module.param("weight")` | the parameter is pulled from the owning stage's module and returned as a tensor here, each call afresh; every call moves the whole matrix, so read a head once per trace rather than once per layer |
 | `module.weight` (the attribute) | raises, naming the owning stage; use `param("weight")` |
 | call the module, `model.model.norm(h)` | the module's state is pulled from the owning stage, the call runs here on it, and the state is dropped again; a module that computes from a buffer outside its state dict has to be called on its owner |
 | `.source` of the module | fails to resolve any operation |
