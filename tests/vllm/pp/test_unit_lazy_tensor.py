@@ -138,6 +138,16 @@ class TestConsumptionMaterializes:
         with pytest.raises(AttributeError, match="index it first"):
             lazy.mean()
 
+    def test_tuple_real_names_the_indexing_fix_for_properties(self):
+        # ``.device`` and ``.shape`` are properties; a property's AttributeError
+        # is retried through __getattr__, which must not shorten the message.
+        lazy = make_lazy((torch.zeros(2), torch.ones(2)))
+        with pytest.raises(AttributeError, match="index it first"):
+            lazy.device
+        with pytest.raises(AttributeError, match="index it first"):
+            lazy.shape
+        assert lazy[0].device == torch.zeros(2).device
+
 
 class TestComparisons:
     # Without explicit comparison methods, == and != fall back to identity

@@ -250,7 +250,14 @@ class LazyRemoteTensor:
     })
 
     def __getattr__(self, name: str):
-        if name.startswith("_") or name in LazyRemoteTensor._OWN_ATTRS:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name in ("shape", "device"):
+            # Python retries a property that raised AttributeError through
+            # __getattr__, which would replace ``_tensor``'s tuple guidance
+            # with a bare ``AttributeError: device``; raise the guidance again.
+            self._tensor(name)
+        if name in LazyRemoteTensor._OWN_ATTRS:
             raise AttributeError(name)
         return getattr(self._tensor(name), name)
 

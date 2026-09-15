@@ -52,11 +52,12 @@ class RemoteShell(PPMissingLayer):
         self._pp_rank = rank
         self._pp_listener = listener
 
-    def _remote(self, use: str) -> NoReturn:
+    def _remote(self, use: str, instead: str = "") -> NoReturn:
         raise RemoteModuleError(
             f"{self._pp_path!r} lives on pipeline stage {self._pp_owner}; {use} is "
             f"not available on stage {self._pp_rank}. Its .output, .input and "
             f".inputs can be read and written from any stage."
+            + (f" {instead}." if instead else "")
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
@@ -108,7 +109,7 @@ class RemoteShell(PPMissingLayer):
     def __getattr__(self, name: str) -> Any:
         meta = self.__dict__.get("_pp_meta")
         if meta is not None and (name in meta._parameters or name in meta._buffers):
-            self._remote(f"its attribute .{name}")
+            self._remote(f"its attribute .{name}", f"param({name!r}) pulls it from the owner")
         return super().__getattr__(name)
 
 
