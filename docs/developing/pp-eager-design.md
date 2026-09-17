@@ -18,7 +18,7 @@ which its last local visit was served, or the step `tracer.iter` pinned it to.
 A value is *produced* on its owner by the same rule: an earlier stage's value
 of the round being run, or a later stage's value of the round just finished.
 `param()` and a call of a shell ask the owner's modules directly and keep the
-answer for the request; the owner answers those requests off its receive
+answer for the engine's life; the owner answers those requests off its receive
 thread, on a stream of its own.
 
 ## The owner side: a serving buffer
