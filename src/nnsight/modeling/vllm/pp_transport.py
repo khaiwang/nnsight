@@ -1,17 +1,19 @@
 """The wire between pipeline stages.
 
-One :class:`Link` per rank carries three kinds of traffic to and from every
-other stage: values a stage's block was served (pushed by the owner as its
-forward serves them, taken by the peers' blocks in the order they ask), a
-block's failure (so a peer waiting on that block's values stops waiting), and
-parameter or state reads answered from the owner's modules by a thread that
-never touches the forward.
+One :class:`Link` per rank. A stage files what its block was served in a
+serving buffer, and answers the other stages' requests for it: a request
+names a worker, a location and which read of that location it is, and is
+answered when the entry is there, held until it is filed, or refused once the
+stage has finished the round the request belongs to without filing it.
+Parameter and state reads are answered from the owner's modules by the same
+thread. Nothing moves unasked.
 
 Per peer there is one sender thread draining an outbound queue and one receive
-thread filing what arrives. Greenlets are switched only from the forward
-thread, so the receive thread files items in an inbox and the forward thread
-takes them; blocking on the inbox from the forward thread is safe because
-nothing a peer sends waits on this rank's forward.
+thread answering requests and filing replies. Greenlets are switched only from
+the forward thread, which blocks on a reply; that is safe because an answer
+never waits on this rank's forward: an entry is filed before the forward
+thread can block, and a request for an entry that will never be filed is
+refused when the round ends.
 
 A message is a header of two int64 (metadata bytes, tensor bytes) and one
 uint8 blob: a pickle of the envelope with every tensor replaced by a
@@ -27,26 +29,24 @@ import pickle
 import queue
 import threading
 import time
-from collections import deque
 from typing import Any, Callable, Optional
 
 import torch
 import torch.distributed as dist
 from torch.utils._pytree import tree_map
 
-# What a stage waits at most for a value a peer is bound to produce; expiry
-# turns a hang into an error naming the value and its owner.
+# What a stage waits at most for an answer; expiry turns a hang into an error
+# naming the value and its owner.
 TIMEOUT_S = float(os.environ.get("NNSIGHT_PP_TIMEOUT", 60.0))
 
 _ALIGN = 64
 _TAG = 0
 
-VALUE = "value"  # a block's read, served on the owner
-CACHE = "cache"  # a cache's observation, recorded on the owner
-ERROR = "error"  # the owner's block failed, or never served this value
-ROUND = "round"  # the owner has run this many rounds of the request; earlier values are all sent
-REQUEST = "request"  # a parameter or state read, answered from the module
-REPLY = "reply"
+PULL = "pull"  # a worker's read of a location: {id, req, ordinal, provider, k, step}
+PARAM = "param"  # a parameter or state read: {id, provider}
+CACHE = "cache"  # a worker's cache observations on the owner: {id, req, ordinal}
+RELEASE = "release"  # the sender is done with a request: {req}
+REPLY = "reply"  # {id, ok, value}
 STOP = "stop"
 
 
@@ -109,7 +109,7 @@ def to_host(value: Any) -> Any:
 
 
 class RemoteError(RuntimeError):
-    """A peer reported that a value will not come, and why."""
+    """A peer refused a request, and why."""
 
 
 class Link:
@@ -121,7 +121,7 @@ class Link:
         world: The group's size.
         resolver: ``provider -> value`` answering parameter and state requests
             from this rank's own modules, or ``None`` on a rank that answers none.
-        timeout: Seconds a take or request waits before raising.
+        timeout: Seconds a request waits for its answer before raising.
     """
 
     def __init__(
@@ -138,14 +138,22 @@ class Link:
         self.peers = [peer for peer in range(world) if peer != rank]
         self.resolver = resolver
         self.timeout = timeout
-        self._condition = threading.Condition()
-        # (request id, worker ordinal) -> provider -> what arrived for it, in order.
-        self._inbox: dict[tuple, dict[str, deque]] = {}
-        # (request id, worker ordinal) -> provider (or None for the whole block) -> why.
-        self._errors: dict[tuple, dict[Optional[str], str]] = {}
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        # The serving buffer: (request, worker ordinal, provider, read index)
+        # -> the value and the peers that have not asked for it yet.
+        self._buffer: dict[tuple, dict] = {}
+        # (request, worker ordinal) -> the worker's cache observations, in order.
+        self._cache: dict[tuple, list] = {}
+        # A request held until its entry is filed: key -> [(peer, id, step)].
+        self._held: dict[tuple, list] = {}
+        # Request id -> rounds this stage has finished for it (see round_done).
+        self._rounds: dict[str, int] = {}
+        # (request, worker ordinal) -> why that worker failed here.
+        self._failed: dict[tuple, str] = {}
+        # Request id -> ranks done with it; entries are dropped when all are.
+        self._released: dict[str, set] = {}
         self._replies: dict[int, tuple[bool, Any]] = {}
-        # (peer, request id) -> rounds the peer has finished for it.
-        self._done: dict[tuple, int] = {}
         self._next_request = 0
         # (request id, provider) -> a parameter or state kept for the request's life.
         self.kept: dict[tuple, Any] = {}
@@ -157,25 +165,126 @@ class Link:
                 thread.start()
                 self._threads.append(thread)
 
-    # ------------------------------------------------------------------ out
+    # ------------------------------------------------------------ the owner
 
-    def publish(self, kind: str, req: str, ordinal: int, provider: str, value: Any, selected: Any = None) -> None:
-        """Send ``value`` (already on the host) to every peer, filed under the worker and provider."""
-        envelope = {"kind": kind, "req": req, "ordinal": ordinal, "provider": provider, "value": value, "selected": selected}
-        for peer in self.peers:
-            self._out[peer].put(envelope)
+    def file(self, req: str, ordinal: int, provider: str, k: int, value: Any) -> None:
+        """File the worker's ``k``-th read of ``provider`` (value on the host) and
+        answer the peers already waiting for it."""
+        key = (req, ordinal, provider, k)
+        with self._lock:
+            self._buffer[key] = {"value": value, "peers": set(self.peers)}
+            waiting = self._held.pop(key, [])
+            for peer, request_id, _ in waiting:
+                self._reply(peer, request_id, True, value)
+                self._took(key, peer)
 
-    def done(self, req: str, rounds: int) -> None:
-        """Tell every peer this stage has finished ``rounds`` rounds of the request,
-        so a peer waiting for a value of an earlier round that never came stops
-        waiting. Sent after the round's last publish, on the same queue."""
-        for peer in self.peers:
-            self._out[peer].put({"kind": ROUND, "req": req, "rounds": rounds})
+    def file_cache(self, req: str, ordinal: int, provider: str, selected: Any, value: Any) -> None:
+        """File a cache observation of the worker's, for the peers to ask for at the end."""
+        with self._lock:
+            self._cache.setdefault((req, ordinal), []).append(
+                {"provider": provider, "selected": selected, "value": value}
+            )
 
-    def fail(self, req: str, ordinal: int, provider: Optional[str], message: str) -> None:
-        """Tell every peer that this worker's ``provider`` (or, with ``None``, anything of it) will not come."""
+    def round_done(self, req: str, rounds: int) -> None:
+        """This stage has finished ``rounds`` rounds of the request: a held
+        request for a value of an earlier round was never filed and is refused."""
+        with self._lock:
+            self._rounds[req] = rounds
+            for key in [key for key in self._held if key[0] == req]:
+                kept = []
+                for peer, request_id, step in self._held[key]:
+                    if step < rounds:
+                        self._reply(peer, request_id, False, f"'{key[2]}.i{step}' was requested but the model already ran past it")
+                    else:
+                        kept.append((peer, request_id, step))
+                if kept:
+                    self._held[key] = kept
+                else:
+                    del self._held[key]
+
+    def fail(self, req: str, ordinal: int, message: str) -> None:
+        """A worker failed here: every request for its values, held or to come, is refused."""
+        with self._lock:
+            self._failed[(req, ordinal)] = message
+            for key in [key for key in self._held if key[:2] == (req, ordinal)]:
+                for peer, request_id, _ in self._held.pop(key):
+                    self._reply(peer, request_id, False, message)
+
+    def finish(self, req: str) -> None:
+        """This stage is done with the request; tell the peers, and drop what was
+        filed for it once every stage is."""
         for peer in self.peers:
-            self._out[peer].put({"kind": ERROR, "req": req, "ordinal": ordinal, "provider": provider, "message": message})
+            self._out[peer].put({"kind": RELEASE, "req": req})
+        with self._lock:
+            self._released.setdefault(req, set()).add(self.rank)
+            self._maybe_drop(req)
+        for key in [key for key in self.kept if key[0] == req]:
+            del self.kept[key]
+
+    def _took(self, key: tuple, peer: int) -> None:
+        entry = self._buffer.get(key)
+        if entry is not None:
+            entry["peers"].discard(peer)
+            if not entry["peers"]:
+                del self._buffer[key]
+
+    def _maybe_drop(self, req: str) -> None:
+        if len(self._released.get(req, ())) < self.world:
+            return
+        for store in (self._buffer, self._held):
+            for key in [key for key in store if key[0] == req]:
+                del store[key]
+        for key in [key for key in self._cache if key[0] == req]:
+            del self._cache[key]
+        self._rounds.pop(req, None)
+        self._released.pop(req, None)
+        for key in [key for key in self._failed if key[0] == req]:
+            del self._failed[key]
+
+    def _reply(self, peer: int, request_id: int, ok: bool, value: Any) -> None:
+        self._out[peer].put({"kind": REPLY, "id": request_id, "ok": ok, "value": value})
+
+    # ----------------------------------------------------------- the reader
+
+    def _ask(self, peer: int, envelope: dict, what: str) -> Any:
+        with self._lock:
+            request_id = self._next_request
+            self._next_request += 1
+        self._out[peer].put({**envelope, "id": request_id})
+        deadline = time.monotonic() + self.timeout
+        with self._condition:
+            while request_id not in self._replies:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RemoteError(f"stage {self.rank} waited {self.timeout:.0f}s for {what} from stage {peer}")
+                self._condition.wait(remaining)
+            ok, value = self._replies.pop(request_id)
+        if not ok:
+            raise RemoteError(value)
+        return value
+
+    def pull(self, owner: int, req: str, ordinal: int, provider: str, k: int, step: int) -> Any:
+        """The worker's ``k``-th read of ``provider``, from its owner, waiting for it.
+
+        Raises :class:`RemoteError` with the owner's reason when it refuses: the
+        owner's worker failed, or the owner finished round ``step`` of the
+        request without its worker reading that visit.
+        """
+        return self._ask(
+            owner,
+            {"kind": PULL, "req": req, "ordinal": ordinal, "provider": provider, "k": k, "step": step},
+            f"{provider!r} of request {req!r}",
+        )
+
+    def request(self, peer: int, provider: str) -> Any:
+        """Ask ``peer`` for ``provider`` (a parameter or a module's state) and wait for it."""
+        return self._ask(peer, {"kind": PARAM, "provider": provider}, repr(provider))
+
+    def pull_cache(self, owner: int, req: str, ordinal: int) -> list[dict]:
+        """Every cache observation the owner filed for the worker, in order."""
+        return self._ask(owner, {"kind": CACHE, "req": req, "ordinal": ordinal}, f"cache of request {req!r}")
+
+    # ------------------------------------------------------------ the wire
 
     def _send_loop(self, peer: int) -> None:
         out = self._out[peer]
@@ -186,8 +295,6 @@ class Link:
             dist.send(blob, group=self.group, group_dst=peer, tag=_TAG)
             if envelope["kind"] == STOP:
                 return
-
-    # ------------------------------------------------------------------- in
 
     def _recv_loop(self, peer: int) -> None:
         while True:
@@ -200,30 +307,46 @@ class Link:
             kind = envelope["kind"]
             if kind == STOP:
                 return
-            if kind == REQUEST:
-                self._answer(peer, envelope)
-                continue
-            with self._condition:
-                if kind in (VALUE, CACHE):
-                    key = (envelope["req"], envelope["ordinal"])
-                    provider = envelope["provider"] if kind == VALUE else CACHE
-                    self._inbox.setdefault(key, {}).setdefault(provider, deque()).append(envelope)
-                elif kind == ERROR:
-                    self._errors.setdefault((envelope["req"], envelope["ordinal"]), {})[envelope["provider"]] = envelope["message"]
-                elif kind == ROUND:
-                    self._done[(peer, envelope["req"])] = envelope["rounds"]
-                elif kind == REPLY:
+            if kind == PULL:
+                self._answer_pull(peer, envelope)
+            elif kind == PARAM:
+                self._answer_param(peer, envelope)
+            elif kind == CACHE:
+                with self._lock:
+                    items = list(self._cache.get((envelope["req"], envelope["ordinal"]), ()))
+                self._reply(peer, envelope["id"], True, items)
+            elif kind == RELEASE:
+                with self._lock:
+                    self._released.setdefault(envelope["req"], set()).add(peer)
+                    self._maybe_drop(envelope["req"])
+            elif kind == REPLY:
+                with self._condition:
                     self._replies[envelope["id"]] = (envelope["ok"], envelope["value"])
-                self._condition.notify_all()
+                    self._condition.notify_all()
 
-    def _answer(self, peer: int, envelope: dict) -> None:
+    def _answer_pull(self, peer: int, envelope: dict) -> None:
+        """Answer from the buffer, refuse, or hold until the entry is filed."""
+        req, ordinal, provider, k, step = (envelope[name] for name in ("req", "ordinal", "provider", "k", "step"))
+        key = (req, ordinal, provider, k)
+        with self._lock:
+            entry = self._buffer.get(key)
+            if entry is not None:
+                self._reply(peer, envelope["id"], True, entry["value"])
+                self._took(key, peer)
+            elif (req, ordinal) in self._failed:
+                self._reply(peer, envelope["id"], False, self._failed[(req, ordinal)])
+            elif self._rounds.get(req, 0) > step:
+                self._reply(peer, envelope["id"], False, f"'{provider}.i{step}' was requested but the model already ran past it")
+            else:
+                self._held.setdefault(key, []).append((peer, envelope["id"], step))
+
+    def _answer_param(self, peer: int, envelope: dict) -> None:
         """Answer a parameter or state request from this rank's modules.
 
-        Runs on the receive thread. The host copy goes on a stream of its own:
-        on the forward's stream it would queue behind the forward's own sends,
-        which wait on the peer whose forward is waiting on this reply.
+        The host copy goes on a stream of its own: on the forward's stream it
+        would queue behind the forward's own sends, which wait on the peer whose
+        forward is waiting on this reply.
         """
-        reply = {"kind": REPLY, "id": envelope["id"]}
         try:
             if self.resolver is None:
                 raise AttributeError(f"stage {self.rank} answers no parameter requests")
@@ -234,102 +357,9 @@ class Link:
                     torch.cuda.current_stream().synchronize()
             else:
                 value = to_host(value)
-            reply.update(ok=True, value=value)
+            self._reply(peer, envelope["id"], True, value)
         except Exception as exception:
-            reply.update(ok=False, value=f"{type(exception).__name__}: {exception}")
-        self._out[peer].put(reply)
-
-    # ------------------------------------------------------------ the forward
-
-    def has(self, req: str, ordinal: int, provider: str) -> bool:
-        """Whether an item for the worker's ``provider`` has arrived (or an error for it)."""
-        with self._condition:
-            return self._ready(req, ordinal, provider) is not None
-
-    def _ready(self, req: str, ordinal: int, provider: str) -> Optional[Any]:
-        key = (req, ordinal)
-        errors = self._errors.get(key)
-        if errors and (provider in errors or None in errors):
-            return errors.get(provider, errors.get(None))
-        items = self._inbox.get(key, {}).get(provider)
-        return items[0] if items else None
-
-    def take(
-        self,
-        req: str,
-        ordinal: int,
-        provider: str,
-        owner: Optional[int] = None,
-        step: Optional[int] = None,
-        timeout: Optional[float] = None,
-    ) -> Any:
-        """The next item the worker was pushed for ``provider``, waiting for it.
-
-        Raises :class:`RemoteError` when the owner reported the value will not
-        come; when ``owner`` and ``step`` are given and the owner has finished
-        that step of the request without sending it (its forward ran past the
-        location before the block asked); and after ``timeout`` seconds.
-        """
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        with self._condition:
-            while True:
-                ready = self._ready(req, ordinal, provider)
-                if isinstance(ready, str):
-                    raise RemoteError(ready)
-                if ready is not None:
-                    return self._inbox[(req, ordinal)][provider].popleft()["value"]
-                if owner is not None and step is not None and self._done.get((owner, req), 0) > step:
-                    raise RemoteError(
-                        f"'{provider}.i{step}' was requested but the model already ran past it"
-                    )
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RemoteError(
-                        f"stage {self.rank} waited {self.timeout:.0f}s for {provider!r} of "
-                        f"request {req!r} and nothing came from its owner"
-                    )
-                self._condition.wait(remaining)
-
-    def take_cache(self, req: str, ordinal: int) -> list[dict]:
-        """Every cache observation that has arrived for the worker, in order;
-        each carries ``provider``, ``selected`` and ``value``."""
-        with self._condition:
-            items = self._inbox.get((req, ordinal), {}).get(CACHE)
-            if not items:
-                return []
-            taken = list(items)
-            items.clear()
-            return taken
-
-    def request(self, peer: int, provider: str, timeout: Optional[float] = None) -> Any:
-        """Ask ``peer`` for ``provider`` (a parameter or a module's state) and wait for it."""
-        with self._condition:
-            request_id = self._next_request
-            self._next_request += 1
-        self._out[peer].put({"kind": REQUEST, "id": request_id, "provider": provider})
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
-        with self._condition:
-            while request_id not in self._replies:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RemoteError(f"stage {self.rank} waited {self.timeout:.0f}s for {provider!r} from stage {peer}")
-                self._condition.wait(remaining)
-            ok, value = self._replies.pop(request_id)
-        if not ok:
-            raise RemoteError(f"stage {peer} could not answer {provider!r}: {value}")
-        return value
-
-    def drop(self, req: str) -> None:
-        """Forget everything filed or kept for a finished request."""
-        with self._condition:
-            for key in [key for key in self._inbox if key[0] == req]:
-                del self._inbox[key]
-            for key in [key for key in self._errors if key[0] == req]:
-                del self._errors[key]
-            for key in [key for key in self._done if key[1] == req]:
-                del self._done[key]
-        for key in [key for key in self.kept if key[0] == req]:
-            del self.kept[key]
+            self._reply(peer, envelope["id"], False, f"stage {self.rank} could not answer {envelope['provider']!r}: {type(exception).__name__}: {exception}")
 
     def close(self) -> None:
         """Stop the threads: each peer's receive loop is told to return, and the

@@ -651,8 +651,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
         return [mediator for rid in request_ids if rid in requests for mediator in requests[rid].workers()]
 
     def _pipeline_announce_failures(self) -> None:
-        """Tell the other stages about workers that failed here, once each, so
-        a peer waiting on such a worker's values stops waiting."""
+        """Refuse the other stages' requests for the values of workers that
+        failed here, once each, so a peer waiting on one stops waiting."""
         link = self.nnsight_model.interleaver.link
         for request in self.nnsight_requests.requests.values():
             for mediator in request.workers():
@@ -661,7 +661,6 @@ class NNsightGPUModelRunner(GPUModelRunner):
                     link.fail(
                         mediator.pp_req,
                         mediator.pp_ordinal,
-                        None,
                         f"the block failed on stage {self.nnsight_model.interleaver.local_rank}: "
                         f"{type(mediator.exception).__name__}: {mediator.exception}",
                     )
@@ -780,13 +779,13 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self.nnsight_requests.record_saves()
         if self.nnsight_pp:
             # One more round of each request done here: the count is what
-            # tells a later serve which parked reads are answerable, and the
-            # peers hear it so one still waiting for a value of this round
-            # that never came stops waiting.
+            # tells a later serve which parked reads are answerable, and a
+            # peer's request for a value of this round that was never filed
+            # is refused from now on.
             interleaver = self.nnsight_model.interleaver
             for req_id in self._pipeline_scheduled:
                 interleaver.rounds[req_id] = interleaver.rounds.get(req_id, 0) + 1
-                interleaver.link.done(req_id, interleaver.rounds[req_id])
+                interleaver.link.round_done(req_id, interleaver.rounds[req_id])
             self._pipeline_scheduled = []
         return output
 

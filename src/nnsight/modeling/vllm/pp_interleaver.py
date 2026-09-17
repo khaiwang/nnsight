@@ -2,12 +2,10 @@
 
 Every stage runs the whole block. This interleaver serves the modules the
 stage holds as any interleaver does, and for the rest: what its own workers
-are served here is pushed to the other stages as it happens (`served`), and
-what its workers ask of other stages is taken from the link's inbox, in the
-order they ask (`chase`, `serve`). A worker asking for a value an earlier
-stage holds is answered in place, since that stage has already produced it; a
-worker asking for a later stage's value parks until this stage's next step,
-by which time that value exists. See ``docs/developing/pp-push-design.md``.
+are served here is filed for the other stages to ask for (`served`), and what
+its workers ask of other stages is pulled from the owner, in the order they
+ask, once the owner has produced it (`chase`, `serve`). See
+``docs/developing/pp-eager-design.md``.
 """
 
 from __future__ import annotations
@@ -19,7 +17,7 @@ from greenlet import getcurrent
 
 from ...intervention.interleaver import Event, Mediator
 from .interleaver import VLLMInterleaver
-from .pp_transport import CACHE, VALUE, Link, RemoteError, to_host
+from .pp_transport import Link, RemoteError, to_host
 
 
 class PPInterleaver(VLLMInterleaver):
@@ -29,7 +27,7 @@ class PPInterleaver(VLLMInterleaver):
         module_map: Which stage holds each module path.
         link: The wire to the other stages.
         local_rank: This stage.
-        device: Where a taken value is placed before the worker gets it.
+        device: Where a pulled value is placed before the worker gets it.
         rounds: Request id -> how many forwards this stage has run for it.
     """
 
@@ -48,6 +46,10 @@ class PPInterleaver(VLLMInterleaver):
         self.local_rank = local_rank
         self.device = device
         self.rounds: dict[str, int] = {}
+        # (request, ordinal, provider) -> reads served here / pulled from a peer,
+        # so a value is named by which read of its location it is.
+        self._served: dict[tuple, int] = {}
+        self._pulled: dict[tuple, int] = {}
 
     # ---------------------------------------------------------------- where
 
@@ -70,51 +72,32 @@ class PPInterleaver(VLLMInterleaver):
         selected: Optional[tuple] = None,
         event: Event = Event.VALUE,
     ) -> None:
-        """Push what this stage just served, then answer what the worker asks next."""
+        """File what this stage just served, then answer what the worker asks next."""
         key = self._key(mediator)
         if self.owner(provider) is None:
             # A local visit is served in the round being run, so that is the
             # step the block is at, whatever module fired.
             mediator.pp_step = self.rounds.get(key[0], 0)
             if event is Event.VALUE and self.link.peers:
-                self.link.publish(CACHE if selected else VALUE, *key, provider, to_host(value), selected)
+                if selected is None:
+                    k = self._served.get((*key, provider), 0)
+                    self._served[(*key, provider)] = k + 1
+                    self.link.file(*key, provider, k, to_host(value))
+                else:
+                    self.link.file_cache(*key, provider, selected, to_host(value))
         if selected is None:
-            self._report_stale(mediator)
             self.chase(mediator)
-
-    def _report_stale(self, mediator: Mediator) -> None:
-        """A worker asking for a local visit the forward already made will never
-        be served; tell the peers waiting on it, so they fail where it failed
-        rather than at their deadline. The worker itself stays parked and is
-        reported when its request ends, as it is on one GPU."""
-        pending = mediator.pending
-        if pending is None or pending.event is not Event.VALUE or pending.provider is None:
-            return
-        if self.owner(pending.provider) is not None or pending.iteration is None:
-            return
-        if pending.iteration < mediator.occurrence(pending.provider):
-            self.link.fail(
-                *self._key(mediator),
-                pending.provider,
-                f"'{pending}' was requested but the model already ran past it",
-            )
 
     def started(self, mediator: Mediator) -> None:
         """A worker has started and parked for the first time."""
         self.chase(mediator)
 
-    # --------------------------------------------------------- the receiver
+    # --------------------------------------------------------- the reader
 
     def _step(self, mediator: Mediator) -> int:
-        """The step of the run the worker's block is at.
-
-        Two sources: a local visit is served in the round being run, which
-        `served` records; and ``tracer.iter`` pins a worker's requests to a
-        step, read off the pending request while the pin stands (it is relaxed
-        after its first hit, and the requests that follow in the same step
-        carry occurrence counts instead). A block with no ``tracer.iter`` and
-        no local visit yet is at step 0.
-        """
+        """The step of the run the worker's block is at: the round of its last
+        local visit (recorded by `served`) or the step ``tracer.iter`` pinned
+        it to, read off the pending request while the pin stands."""
         pending = mediator.pending
         if mediator.iteration is not None and pending is not None and pending.iteration is not None:
             mediator.pp_step = pending.iteration
@@ -139,9 +122,8 @@ class PPInterleaver(VLLMInterleaver):
         """Answer the worker's requests for other stages' modules as far as possible now.
 
         A write to another stage's module is absorbed (the owner applies the
-        same line). A read is taken from the inbox in place when the owner has
-        produced it (see `_produced`), which for an earlier stage's value in
-        the round being run is always; otherwise the worker stays parked for
+        same line). A read is pulled from the owner in place when the owner has
+        produced it (see `_produced`); otherwise the worker stays parked for
         `serve` to answer at a later step.
         """
         while mediator.alive and (pending := mediator.pending) is not None and pending.provider is not None:
@@ -154,12 +136,13 @@ class PPInterleaver(VLLMInterleaver):
             if pending.event is not Event.VALUE or not self._produced(mediator, owner, final):
                 return
             self._take(mediator, pending.provider)
-            self._report_stale(mediator)
 
     def _take(self, mediator: Mediator, provider: str) -> None:
-        """Hand the worker the next pushed item for ``provider``, or the owner's failure."""
+        """Pull the worker's next read of ``provider`` from its owner and hand it over."""
         key = self._key(mediator)
         owner, step = self.owner(provider), self._step(mediator)
+        k = self._pulled.get((*key, provider), 0)
+        self._pulled[(*key, provider)] = k + 1
         mediator.worker.parent = getcurrent()
         # A pinned step relaxes on its first hit, as it does when a local visit
         # serves it, so the step's later requests follow the model.
@@ -167,7 +150,7 @@ class PPInterleaver(VLLMInterleaver):
             mediator.iteration = None
         try:
             try:
-                value = self.link.take(*key, provider, owner, step)
+                value = self.link.pull(owner, *key, provider, k, step)
             except RemoteError as error:
                 mediator.pending = mediator.worker.throw(error)
                 return
@@ -187,25 +170,30 @@ class PPInterleaver(VLLMInterleaver):
         """Resume workers parked on other stages' values that are now produced.
 
         Called at the start of a step for the workers of the requests it runs,
-        and at collect (``final``) for a finished request's workers. Cache
-        observations that arrived for the workers are recorded on their caches.
+        and at collect (``final``) for a finished request's workers, when the
+        other stages' cache observations for them are fetched and recorded too.
         """
         for mediator in mediators:
             key = self._key(mediator)
-            for item in self.link.take_cache(*key):
-                for cache in mediator.caches:
-                    if item["provider"] in cache.subscriptions():
-                        cache.observe_selected(item["selected"], item["value"])
+            if final and mediator.caches:
+                for owner in self.link.peers:
+                    for item in self.link.pull_cache(owner, *key):
+                        for cache in mediator.caches:
+                            if item["provider"] in cache.subscriptions():
+                                cache.observe_selected(item["selected"], item["value"])
             if not mediator.alive or (pending := mediator.pending) is None or pending.provider is None:
                 continue
             owner = self.owner(pending.provider)
             if owner is None or pending.event is not Event.VALUE or not self._produced(mediator, owner, final):
                 continue
             self._take(mediator, pending.provider)
-            self._report_stale(mediator)
             self.chase(mediator, final)
 
     def finished(self, req: str) -> None:
-        """Forget a request: its rounds here and everything the link filed for it."""
+        """Forget a request: its rounds and read counts here, and its entries on
+        every stage once every stage is done with it."""
         self.rounds.pop(req, None)
-        self.link.drop(req)
+        for store in (self._served, self._pulled):
+            for key in [key for key in store if key[0] == req]:
+                del store[key]
+        self.link.finish(req)

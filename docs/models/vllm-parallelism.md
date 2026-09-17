@@ -37,14 +37,14 @@ top1 = logits.argmax(-1).item()
 
 | use of a module on another stage | what happens |
 |---|---|
-| read `.output`, `.input`, `.inputs` | the block waits for the value; the owning stage sends it as its own copy of the block reads it |
+| read `.output`, `.input`, `.inputs` | the block waits for the value; it is fetched from the owning stage, which keeps what its own copy of the block read until every stage has fetched it |
 | write `.output`, `.input`, `.skip()` | absorbed here, applied on the owning stage |
 | `module.param("weight")` | the parameter is fetched from the owning stage's module, kept for the rest of the trace |
 | `module.weight` (the attribute) | raises, naming the owning stage; use `param("weight")` |
 | call the module, `model.model.norm(h)` | the module's state is fetched from the owning stage, the call runs here on it; a module that computes from a buffer outside its state dict has to be called on its owner |
 | `.source` of the module | fails to resolve any operation |
 
-Saved values come back from the first stage, which holds every value the block read. A value sent from another stage is a copy taken as the block read it; a value of a module the first stage holds is a view of the engine's buffer, as on one GPU, so the "clone what you keep" rule of [vllm.md](vllm.md) applies to those and `NNSIGHT_VLLM_CLONE_READS` covers both alike. `tracer.iter` steps every stage together.
+Saved values come back from the first stage, which holds every value the block read. A value fetched from another stage is a copy taken as the block read it; a value of a module the first stage holds is a view of the engine's buffer, as on one GPU, so the "clone what you keep" rule of [vllm.md](vllm.md) applies to those and `NNSIGHT_VLLM_CLONE_READS` covers both alike. `tracer.iter` steps every stage together.
 
 The ordering rule is the one a single GPU has: a read parks the block until the model reaches the location, so a location the forward passes meanwhile is out of order afterwards. On a later stage this means a read of a later stage's value parks the block until that stage runs, and the local layers passed in the meantime cannot be read after it. Read the local values first.
 
@@ -52,7 +52,7 @@ The ordering rule is the one a single GPU has: a read parks the block until the 
 model = VLLM("Qwen/Qwen2.5-14B-Instruct", pipeline_parallel_size=2)
 with model.trace(prompt):
     early = model.model.layers[3].output[0]                 # stage 0's layer, local there
-    normed = model.model.norm.output[0]                     # stage 1's, sent where needed
+    normed = model.model.norm.output[0]                     # stage 1's, fetched where needed
     logits = normed[-1] @ model.lm_head.param("weight").T   # the head, fetched to stage 0
     top1 = logits.argmax(-1).save()
 ```
