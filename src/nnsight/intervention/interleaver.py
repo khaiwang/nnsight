@@ -39,6 +39,7 @@ location the model already ran past raises [`OutOfOrderError`][nnsight.intervent
 from __future__ import annotations
 
 import enum
+import sys
 import warnings
 import weakref
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
@@ -192,6 +193,9 @@ class Mediator:
         # block's own mutations; otherwise (a one-shot trace/invoke body) it execs
         # against the stored scope so push_result can read back the values it saved.
         self.code = code
+        # The block's source, when it was rebuilt from one (see __setstate__);
+        # a runtime that reads the block ahead of running it parses this.
+        self.source: Optional[str] = None
         self.glbls = glbls
         self.lcls = Scope(lcls, {} if shared is None else shared, glbls)
         self.copy = copy
@@ -211,6 +215,9 @@ class Mediator:
         # [`Pending`][nnsight.intervention.interleaver.Pending]), or None when it
         # isn't parked.
         self.pending: Pending | None = None
+        # The block line the pending request was made from (see `event`), or
+        # None when it was not made from the block's own frame.
+        self.line: Optional[int] = None
         # Which occurrence of a location the worker is currently asking for (or
         # None when relaxed). See `handle` for how it is matched.
         self.iteration: int | None = 0
@@ -283,6 +290,7 @@ class Mediator:
             filename,
         )
         self.__init__(compile(source, filename, "exec"), glbls, lcls, copy=state["copy"])
+        self.source = source
         self.presaved = state["presaved"]
 
     @classmethod
@@ -325,6 +333,7 @@ class Mediator:
         # the flushed swap relaxes a pinned step (see `handle`), and this request
         # is the pinned one.
         occurrence = mediator.wanted(location)
+        mediator.line = cls._line(mediator)
         mediator.flush()
         return getcurrent().parent.switch(Pending(event, location, occurrence, *rest))
 
@@ -339,6 +348,14 @@ class Mediator:
         waiting, self.transform = self.transform, None
         if waiting is not None:
             getcurrent().parent.switch(Pending(Event.SWAP, waiting.location, waiting.occurrence, waiting.fn()))
+
+    @staticmethod
+    def _line(mediator: "Mediator") -> Optional[int]:
+        """The line of the block the worker is executing, read off its frame."""
+        frame = sys._getframe(2)
+        while frame is not None and frame.f_code is not mediator.code:
+            frame = frame.f_back
+        return None if frame is None else frame.f_lineno
 
     def occurrence(self, location: str) -> int:
         """How many times the model has reached ``location`` since this worker started."""
@@ -497,13 +514,16 @@ class Mediator:
             # "unpinned"; None already is).
             if self.iteration:
                 self.iteration = None
+            # The switch below parks the worker on its next request, which
+            # replaces `line`; this request's is what `served` is told.
+            line = self.line
             if pending.event is Event.VALUE:  # serve this worker only its rows
                 served = value if batcher is None else batcher.narrow(value, self.batch_group)
                 self.pending = self.switch(served)
                 # The worker has what it asked for and has parked again; a
                 # runtime whose ranks each run this block hears about both.
                 if self.interleaver is not None:
-                    self.interleaver.served(self, provider, served)
+                    self.interleaver.served(self, provider, served, line=line)
             elif pending.event is Event.SWAP:  # splice its edit back into the batch
                 if batcher is None:
                     value = pending.value
@@ -511,7 +531,7 @@ class Mediator:
                     value = batcher.widen(value, self.batch_group, pending.value)
                 self.pending = self.switch()
                 if self.interleaver is not None:
-                    self.interleaver.served(self, provider, None, event=Event.SWAP)
+                    self.interleaver.served(self, provider, None, event=Event.SWAP, line=line)
             elif pending.event is Event.SKIP:  # gather per-invoke replacements
                 if batcher is None:
                     value = pending.value
@@ -521,7 +541,7 @@ class Mediator:
                     )
                 self.pending = self.switch()
                 if self.interleaver is not None:
-                    self.interleaver.served(self, provider, None, event=Event.SKIP)
+                    self.interleaver.served(self, provider, None, event=Event.SKIP, line=line)
             pending = self.pending
         return value
 
@@ -871,6 +891,7 @@ class Interleaver:
         value: Any,
         selected: Optional[tuple] = None,
         event: Event = Event.VALUE,
+        line: Optional[int] = None,
     ) -> None:
         """A worker's request at ``provider`` was just served and it has parked again.
 
@@ -880,7 +901,8 @@ class Interleaver:
         ``mediator.pending`` already the worker's next request; and by `handle`
         after a cache subscribed to ``provider`` recorded ``value`` (``selected``
         is that cache's ``(path, slot)``). A read's ``value`` is what the consumer
-        got: narrowed to the worker's rows, whole across a sharded model. Nothing
+        got: narrowed to the worker's rows, whole across a sharded model; ``line``
+        is the block line the served request was made from, when known. Nothing
         here; a runtime whose ranks each run the same block against a part of the
         model overrides this to carry values to the ranks that do not hold this
         location and to answer what the worker asks of them next.
