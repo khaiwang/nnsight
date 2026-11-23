@@ -88,6 +88,7 @@ def main():
     ap.add_argument("--B", type=int, default=8)
     ap.add_argument("--T", type=int, default=3)
     ap.add_argument("--ragged", action="store_true", help="two prompt lengths, interleaved")
+    ap.add_argument("--taps", action="store_true", help="CUDA graphs on, layer outputs as taps")
     args = ap.parse_args()
 
     import prof
@@ -96,7 +97,8 @@ def main():
     from nnsight.modeling.vllm.model_runners.GPUModelRunner import NNsightGPUModelRunner
 
     prof.track(NNsightGPUModelRunner)
-    model = VLLM(args.model, dispatch=True, gpu_memory_utilization=0.5, max_model_len=1024)
+    extra = {"taps": ["model.layers.*.output"]} if args.taps else {}
+    model = VLLM(args.model, dispatch=True, gpu_memory_utilization=0.5, max_model_len=1024, **extra)
     runner = prof.RUNNERS[0]
     config = model.vllm_entrypoint.llm_engine.model_config.hf_config
     L = config.num_hidden_layers // 2
@@ -105,7 +107,10 @@ def main():
     if args.ragged:
         prompts = [p[: 48 - 7 * (i % 2)] for i, p in enumerate(prompts)]
 
-    for block in (read_block, steer_block, swap_block, lens_block, cond_block):
+    blocks = (read_block, steer_block, swap_block, lens_block, cond_block)
+    if args.taps:  # `mlp.output` is not a tap
+        blocks = (read_block, steer_block, lens_block, cond_block)
+    for block in blocks:
         results = {}
         for fuse in (False, True):
             runner.nnsight_requests.fuse = fuse

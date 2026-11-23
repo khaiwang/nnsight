@@ -1,0 +1,3 @@
+{"subinterpreter_import_torch": "RunFailedError <class 'ImportError'>: module _ctypes does not support loading in subinterpreters"}
+{"B": 16, "first_ms": 1057.52, "roundtrip_ms_median": 0.449, "site_ms_for_B": 7.2, "writes_visible_in_parent": true, "child_gpu_mem": ["2947724, 494 MiB"]}
+{"B": 256, "first_ms": 1.01, "roundtrip_ms_median": 0.386, "site_ms_for_B": 98.7, "writes_visible_in_parent": true, "child_gpu_mem": ["2947724, 494 MiB"]}

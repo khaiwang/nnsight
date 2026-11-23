@@ -1,0 +1,3 @@
+{"body": "read", "B": 64, "loop_us_per_request": 9.67, "inside_torch_calls_us_per_request": 9.5, "interpreter_us_per_request": 0.17}
+{"body": "steer", "B": 64, "loop_us_per_request": 9.63, "inside_torch_calls_us_per_request": 9.42, "interpreter_us_per_request": 0.21}
+{"body": "lens", "B": 64, "loop_us_per_request": 43.19, "inside_torch_calls_us_per_request": 42.86, "interpreter_us_per_request": 0.33}
