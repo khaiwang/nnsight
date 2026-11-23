@@ -1058,8 +1058,13 @@ class VLLM(Remotable):
                     "(temperature, top_p, max_tokens, ...)."
                 )
 
+        # Invokes written in a loop carry the same block over the same captured
+        # objects; pickling walks every envoy the block references, so such a block
+        # is serialized once and its bytes reused. Equal bytes are also what lets
+        # the engine fuse the requests into one worker (see `.fusion`).
+        payloads: dict = {}
         for index, (mediator, param) in enumerate(zip(attached, params)):
-            param.extra_args = {"nnsight_mediator": dumps(mediator)}
+            param.extra_args = {"nnsight_mediator": self._payload(mediator, payloads)}
             named = getattr(param, "nnsight_named", frozenset())
             if "lora_request" not in named:
                 lora_requests[index] = trace_adapter
@@ -1082,6 +1087,27 @@ class VLLM(Remotable):
                     setattr(param, attr, value)
 
         return attached
+
+    @staticmethod
+    def _payload(mediator: Any, payloads: dict) -> bytes:
+        """``dumps(mediator)``, reused for a block and captured objects already serialized this trace."""
+        from ...intervention.serialization import reduce_block
+
+        if mediator.node is None:
+            return dumps(mediator)
+        source, used_globals, used_locals = reduce_block(mediator.node, mediator.glbls, mediator.lcls)
+        key = (
+            source,
+            tuple(sorted((name, id(value)) for name, value in used_globals.items())),
+            tuple(sorted((name, id(value)) for name, value in used_locals.items())),
+        )
+        known = payloads.get(key)
+        if known is None:
+            known = payloads[key] = (dumps(mediator), mediator.presaved)
+        else:
+            # `__getstate__` records this on the mediator it serialized.
+            mediator.presaved = known[1]
+        return known[0]
 
     def interleave(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         """Dispatch the trace to the engine instead of running it here.

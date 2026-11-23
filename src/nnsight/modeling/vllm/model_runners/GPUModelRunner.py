@@ -43,6 +43,7 @@ from ....tracing.tracer import _local, inc
 from ..batching import VLLMBatcher
 from ..collect import dumps_compact
 from ..fragments import VLLMFragments
+from ..fusion import Cohort, Rows, fuse_enabled
 from ..interleaver import VLLMInterleaver
 from ..vllm import VLLM
 
@@ -63,7 +64,10 @@ class Request:
     is the token id that ends the request (see ``_finish_erred``).
     """
 
-    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos")
+    __slots__ = (
+        "id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos",
+        "cohort", "member",
+    )
 
     def __init__(self, request_id: str) -> None:
         self.id = request_id
@@ -83,6 +87,10 @@ class Request:
         self.harvested: dict[str, dict] = {}
         self.error: dict | None = None
         self.eos: int | None = None
+        # A request fused with others (see `..fusion`) has no worker of its own:
+        # ``cohort`` holds the one they share and ``member`` its index in it.
+        self.cohort: Cohort | None = None
+        self.member = 0
 
     def named(self, ids) -> bool:
         """Whether ``ids`` (the engine's, or the scheduler's) name this request."""
@@ -103,6 +111,9 @@ class Request:
 
     def saves(self) -> dict:
         """The trace's block-scope values that were marked with ``.save()``."""
+        if self.cohort is not None:
+            cohort = self.cohort
+            return {name: cohort.select(value, self.member) for name, value in _saved(cohort.mediator).items()}
         return {} if self.mediator is None else _saved(self.mediator)
 
     def deferred(self) -> dict | None:
@@ -113,6 +124,8 @@ class Request:
         """
         if self.error is not None:
             return self.error
+        if self.cohort is not None:
+            return _error(self.cohort.mediator)
         return None if self.mediator is None else _error(self.mediator)
 
 
@@ -164,6 +177,11 @@ class Requests:
         self.counts: dict[str, int] = {}
         # Rows in this step's batch, for `unflatten`.
         self.nrows = 0
+        # Fused requests (see `..fusion`): the cohorts in flight, and the keys of
+        # blocks that turned out not to run under vmap.
+        self.fuse = fuse_enabled()
+        self.cohorts: list[Cohort] = []
+        self.unfusable: set = set()
 
     def register(
         self,
@@ -200,6 +218,8 @@ class Requests:
         saw inside one recompute step, so a fresh block would be short by exactly
         those steps — `scope` keeps the steps they sat out off their count).
         """
+        # Requests that start in this step with the same block, by fusion key.
+        alike: dict[Any, list[tuple[Request, bytes]]] = {}
         for data in new_requests:
             if data.req_id in self.requests:
                 continue
@@ -240,10 +260,32 @@ class Requests:
                 request.copies[registration_id] = copy
             if "nnsight_mediator" not in extra_args:
                 continue
+            payload = extra_args["nnsight_mediator"]
+            if self.fuse:
+                tokens = data.prefill_token_ids or data.prompt_token_ids or ()
+                key = (payload, tuple(wanted or ()), len(tokens), params.n)
+                if key not in self.unfusable:
+                    alike.setdefault(key, []).append((request, payload))
+                    continue
             try:
-                request.mediator = loads(extra_args["nnsight_mediator"], persistent_objects=persistent_objects)
+                request.mediator = loads(payload, persistent_objects=persistent_objects)
             except Exception as exception:
                 request.error = capture_exception(exception)
+
+        for key, members in alike.items():
+            payload = members[0][1]
+            try:
+                if len(members) == 1:
+                    members[0][0].mediator = loads(payload, persistent_objects=persistent_objects)
+                    continue
+                cohort = Cohort(key, payload, persistent_objects, len(members))
+            except Exception as exception:
+                for request, _ in members:
+                    request.error = capture_exception(exception)
+                continue
+            self.cohorts.append(cohort)
+            for member, (request, _) in enumerate(members):
+                request.cohort, request.member = cohort, member
 
     def refuse_chunked(self, batch: "InputBatch") -> None:
         """Give a request whose prompt this step only partly prefills its error, not a worker.
@@ -276,7 +318,9 @@ class Requests:
 
     def workers(self) -> list:
         """Every worker this engine is carrying, traced and registered alike."""
-        return [mediator for request in self.requests.values() for mediator in request.workers()]
+        return [mediator for request in self.requests.values() for mediator in request.workers()] + [
+            cohort.mediator for cohort in self.cohorts
+        ]
 
     def scope(self, model: "VLLM", spans: list[tuple[str, int]]) -> None:
         """Point every worker at its own tokens within this step's batch.
@@ -297,8 +341,8 @@ class Requests:
         scheduled = []
         start = 0
 
-        def take(mediator: Any, row: int, tokens: int) -> None:
-            """Give one worker this request's span, starting it the first time."""
+        def take(mediator: Any, group: Any, rows: Any) -> None:
+            """Give one worker its token span and logits rows, starting it the first time."""
             # A finished block is dropped — its work is done and it must not run
             # again — unless it holds open caches (tracer.cache() observes every
             # step until the request ends). `worker is not None` means started;
@@ -307,8 +351,8 @@ class Requests:
             finished = started and not mediator.alive
             if finished and not mediator.caches:
                 return
-            mediator.batch_group = [start, tokens]
-            mediator.row = row
+            mediator.batch_group = group
+            mediator.rows = rows
             scheduled.append(mediator)
             # Which requests run is only settled here, once the forward has
             # already begun, so a worker is started the moment its request is
@@ -331,8 +375,20 @@ class Requests:
             request = self.requests.get(request_id)
             if request is not None:
                 for mediator in request.workers():
-                    take(mediator, row, tokens)
+                    take(mediator, [start, tokens], [row, 1])
+                if request.cohort is not None:
+                    request.cohort.placed[request.member] = (start, tokens, row)
             start += tokens
+
+        # A cohort's worker runs once for all of its members in the step.
+        for cohort in self.cohorts:
+            try:
+                settled = cohort.settle()
+            except RuntimeError as exception:
+                cohort.mediator.exception = exception
+                continue
+            if settled is not None:
+                take(cohort.mediator, *settled)
 
         # A started worker whose request is out of this step (vLLM preempted it)
         # must not count the step's visits as its own: move its `base` past
@@ -360,7 +416,7 @@ class Requests:
         spans that scoped the forward would select the wrong thing.
         """
         for mediator in model.interleaver.mediators:
-            mediator.batch_group = [mediator.row, 1]
+            mediator.batch_group = mediator.rows
         model.interleaver.batcher.total = self.nrows
 
     def harvest(self, finished: set[str]) -> None:
@@ -392,7 +448,10 @@ class Requests:
         # say — is over and owed nothing, and no collect will come asking about
         # it, so it is dropped here, off the scheduler.
         for request in list(self.requests.values()):
-            if request.named(finished) and request.mediator is None and request.error is None and not request.harvested:
+            if (
+                request.named(finished) and request.mediator is None and request.cohort is None
+                and request.error is None and not request.harvested
+            ):
                 del self.requests[request.id]
 
     def serve_result(self, mediator: Any, output: Any) -> None:
@@ -648,6 +707,14 @@ class NNsightGPUModelRunner(GPUModelRunner):
                 continue
             if request.eos is not None:
                 sampler_output.sampled_token_ids[mediator.batch_group[0]] = request.eos
+        # A cohort's error is every member's; each ends at its own row.
+        for request in self.nnsight_requests.requests.values():
+            cohort = request.cohort
+            if cohort is None or cohort.mediator.exception is None or cohort.mediator.batch_group is None:
+                continue
+            row = cohort.mediator.batch_group.starts[request.member]
+            if row is not None and request.eos is not None:
+                sampler_output.sampled_token_ids[row] = request.eos
 
     def collect_nnsight(
         self,
@@ -711,6 +778,17 @@ class NNsightGPUModelRunner(GPUModelRunner):
             requests.harvest(finished)
 
         taps = self.nnsight_model.interleaver.taps
+        # A cohort's worker is wound up before any member reads its saves, once
+        # this collect accounts for the last members still in it.
+        for request in requests.requests.values():
+            if request.cohort is not None and request.named(finished):
+                request.cohort.left.add(request.member)
+        for cohort in [cohort for cohort in requests.cohorts if cohort.over]:
+            requests.cohorts.remove(cohort)
+            requests.finish_dangling(cohort.mediator, taps)
+            error = cohort.mediator.exception
+            if isinstance(error, RuntimeError) and "vmap" in str(error):
+                requests.unfusable.add(cohort.key)
         for request in list(requests.requests.values()):
             if not request.named(wanted):
                 continue
@@ -749,6 +827,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
                     # Still parked when its request finished: waiting on a
                     # location the model never reached — its deferred error.
                     requests.finish_dangling(mediator, taps)
+                sequence["saves"] = request.saves()
+            elif request.cohort is not None:
                 sequence["saves"] = request.saves()
             note(entry, request.deferred())
             if done and not request.copies:

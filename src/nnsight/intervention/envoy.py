@@ -880,7 +880,10 @@ class Envoy:
             interleaving = self.interleaver.interleaving
             self.interleaver.interleaving = False
             try:
-                return self._module(*args, **kwargs)
+                mediator = Mediator.running()
+                if mediator is None:
+                    return self._module(*args, **kwargs)
+                return mediator.adhoc(self._module, args, kwargs)
             finally:
                 self.interleaver.interleaving = interleaving
         return self._module(*args, **kwargs)

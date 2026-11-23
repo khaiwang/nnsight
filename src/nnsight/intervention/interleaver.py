@@ -303,10 +303,24 @@ class Mediator:
         taken for "no such attribute" and comes back out of ``__getattr__`` as one,
         naming the property instead of the reason.
         """
-        mediator = getattr(getcurrent(), "mediator", None)
+        mediator = cls.running()
         if mediator is None:
             raise ValueError(f"Cannot access `{what}` outside of interleaving")
-        return mediator()
+        return mediator
+
+    @classmethod
+    def running(cls) -> Optional["Mediator"]:
+        """The mediator whose worker is running now, or ``None`` on the model side."""
+        mediator = getattr(getcurrent(), "mediator", None)
+        return None if mediator is None else mediator()
+
+    def adhoc(self, module: Any, args: tuple, kwargs: dict) -> Any:
+        """Run a module this worker called ad hoc (see `Envoy.__call__`).
+
+        The seam a worker that does not hand its block plain tensors overrides:
+        vLLM's fused worker runs the call once over every member's rows.
+        """
+        return module(*args, **kwargs)
 
     @classmethod
     def event(cls, event: Event, location: str, *rest: Any) -> Any:
