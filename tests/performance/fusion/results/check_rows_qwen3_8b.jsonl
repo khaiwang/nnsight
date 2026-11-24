@@ -1,0 +1,4 @@
+{"model": "Qwen/Qwen3-8B", "B": 64, "op": "norm (bf16)", "rows_differing": 0, "elements_differing": 0, "elements": 262144, "max_abs": 0.0}
+{"model": "Qwen/Qwen3-8B", "B": 64, "op": "lm_head (bf16)", "rows_differing": 64, "elements_differing": 14225, "elements": 9723904, "max_abs": 0.0625}
+{"model": "Qwen/Qwen3-8B", "B": 64, "op": "lm_head(norm) (bf16)", "rows_differing": 64, "elements_differing": 14225, "elements": 9723904, "max_abs": 0.0625}
+{"model": "Qwen/Qwen3-8B", "B": 64, "op": "lm_head (float32 weight and input)", "rows_differing": 64, "elements_differing": 9182290, "elements": 9723904, "max_abs": 3.4332275390625e-05}

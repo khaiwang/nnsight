@@ -15,7 +15,7 @@ tags: [reference, config]
 from nnsight import CONFIG
 print(CONFIG)
 # API=ApiConfig(HOST='https://api.ndif.us', APIKEY=None, COMPRESS=True)
-# APP=AppConfig(DEBUG=False, REMOTE_LOGGING=True, PYMOUNT=True, DISABLE_CPP_BACKTRACE=True)
+# APP=AppConfig(DEBUG=False, REMOTE_LOGGING=True, PYMOUNT=True, DISABLE_CPP_BACKTRACE=True, FUSE=False)
 ```
 
 ## How config is loaded
@@ -54,6 +54,7 @@ CONFIG.set_default_api_key("YOUR_NDIF_KEY")   # set APIKEY and save in one call
 | `APP.REMOTE_LOGGING` | `bool` | `True` | Show the remote status display (spinner + RECEIVED/QUEUED/RUNNING/LOG …) and the download progress bar; `print(...)` in a remote block arrives as `LOG` status here. | Disable for silent runs. |
 | `APP.PYMOUNT` | `bool` | `True` | Mount `.save()` onto every Python object (via the optional C extension) so `value.save()` works in a trace. When `False` (or the extension didn't build), use `nnsight.save(value)`. Mounting adds `.save` to all objects process-wide, so anything checking `hasattr(x, "save")` will see it. | Disable if you only use `nnsight.save()`, or a class's own `.save()` conflicts. |
 | `APP.DISABLE_CPP_BACKTRACE` | `bool` | `True` | At import, neutralize glibc `backtrace()` so a torch C++ error raised inside an interleaving greenlet surfaces as a normal Python exception instead of segfaulting the process. Empties torch's (rarely used) *C++* backtrace string process-wide; Python tracebacks and error messages are unaffected. Only glibc/x86-64 Linux is touched. | Turn off (via `NNSIGHT_DISABLE_CPP_BACKTRACE=0`) only if you need torch's C++ stack traces and accept the crash risk. |
+| `APP.FUSE` | `bool` | `False` | In a local trace, run adjacent invokes that carry the same block as one worker under `torch.vmap` instead of one worker per invoke (`src/nnsight/intervention/fusion.py`). If a block of such a trace raises, the trace is rerun with one worker per invoke. Experimental. | Enable (or `NNSIGHT_FUSE=1`) for traces written as a loop of invokes over many prompts. |
 
 
 > **Why `DISABLE_CPP_BACKTRACE` exists.** A torch C++ error raised inside a greenlet captures a glibc backtrace that walks off the greenlet's copied stack slice and segfaults. Emptying that one call removes the crash and changes nothing Python can see.
@@ -66,6 +67,7 @@ CONFIG.set_default_api_key("YOUR_NDIF_KEY")   # set APIKEY and save in one call
 | `NDIF_HOST` | Sets `CONFIG.API.HOST` at import. |
 | `NNSIGHT_DEBUG` | If set (any value), forces `CONFIG.APP.DEBUG = True`. |
 | `NNSIGHT_DISABLE_CPP_BACKTRACE` | Overrides `CONFIG.APP.DISABLE_CPP_BACKTRACE`. Falsy values (`0`, `false`, `no`, `off`) turn the guard **off**; anything else keeps it on (the default). |
+| `NNSIGHT_FUSE` | Overrides `CONFIG.APP.FUSE`. Falsy values (`0`, `false`, `no`, `off`) turn it off; anything else turns it on. |
 | `NNSIGHT_CONFIG` | Path to the user config file (overrides the `~/.config/nnsight/config.yaml` default). |
 | `NNSIGHT_VLLM_CLONE_READS` | vLLM only; not a `CONFIG` field, so set it in the environment before `VLLM(...)`. Truthy serves blocks private copies instead of views into engine memory. Behavior and trade-offs: [vLLM: serving copies instead of views](../models/vllm.md#serving-copies-instead-of-views). |
 | `XDG_CONFIG_HOME` | Base dir for the default user config path. |
