@@ -36,40 +36,6 @@ if TYPE_CHECKING:
 BatchGroup = Optional[list]
 
 
-class Span(list):
-    """The ``[start, size]`` rows of an invoke whose input was padded on its behalf.
-
-    A session loop's traces share a forward (intervention/loops.py) although
-    their inputs differ in length, so the shorter ones are padded. The block of
-    such a trace was written for its own input, and is served each value with
-    the padding cut away: along every dimension as long as the padded input,
-    the positions that hold this invoke's tokens. A location's token dimensions
-    are the same on every visit, so they are found by that length, which
-    `nnsight.intervention.loops` makes sure no other dimension of the model has.
-
-    Attributes:
-        tokens: The invoke's own number of tokens.
-        padded: The number of tokens every row of the batch was padded to.
-        side: ``"left"`` or ``"right"``: where the padding is.
-    """
-
-    def __init__(self, start: int, size: int, tokens: int, padded: int, side: str) -> None:
-        super().__init__([start, size])
-        self.tokens = tokens
-        self.padded = padded
-        self.side = side
-
-    def unpad(self, tensor: torch.Tensor) -> torch.Tensor:
-        """``tensor`` (these rows) as a view without the padding."""
-        if self.tokens == self.padded:
-            return tensor
-        offset = self.padded - self.tokens if self.side == "left" else 0
-        for dim in range(1, tensor.dim()):
-            if tensor.shape[dim] == self.padded:
-                tensor = tensor.narrow(dim, offset, self.tokens)
-        return tensor
-
-
 class SkipParts:
     """Skip replacements collected across the invokes of one batched forward.
 
@@ -160,8 +126,6 @@ class Batcher:
         start, size = group
         if tensor.shape[0] == self.total:
             view = tensor.narrow(0, start, size)
-            if isinstance(group, Span):
-                view = group.unpad(view)
             # Mark the slice so a `.backward()` gradient hook can tell it apart from a
             # user-made view: it isn't in the loss graph (the model runs on the full
             # batch), so its hook must redirect to the storage-owning base that is
@@ -214,13 +178,6 @@ class Batcher:
         if full.shape[0] != self.total:
             return edited
         start, size = group
-        if isinstance(group, Span) and group.tokens != group.padded:
-            # The block's value has no padding: write it over the tokens of a
-            # copy of these rows, whose padding stays as the model made it.
-            rows = full.narrow(0, start, size).clone()
-            if group.unpad(rows).shape == edited.shape:
-                group.unpad(rows).copy_(edited)
-                edited = rows
         # cat (not in-place) keeps autograd correct for leaves/views and avoids
         # aliasing when `edited` is a narrowed view of `full`.
         pre = full.narrow(0, 0, start)

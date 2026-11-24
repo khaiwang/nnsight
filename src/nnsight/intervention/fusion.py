@@ -87,7 +87,8 @@ from torch._C import _functorch as functorch
 from ..tracing.tracer import _saves
 from ..tracing.util import Scope
 from ..util import apply
-from .batching import Batcher, Span
+from .batching import Batcher
+from .padding import PaddedBatcher, Span
 from .cache import CacheView
 from .interleaver import EarlyStopException, Event, Mediator, Pending
 
@@ -320,10 +321,10 @@ class Rows(Span):
         size: Rows per member (an invoke may hold a list of prompts).
     """
 
-    def __init__(self, start: int, members: int, size: int, tokens: int = 0, padded: int = 0, side: str = "left") -> None:
-        # Members of one run have inputs of one length (`_join`), so they share
-        # what a `Span` says about padding; none by default.
-        super().__init__(start, members * size, tokens, padded, side)
+    def __init__(self, start: int, members: int, size: int, tokens: int = 0, side: str = "left") -> None:
+        # Members of one run have inputs of one length (`_join`), so under a
+        # `PaddedBatcher` they are one `Span`.
+        super().__init__(start, members * size, tokens, side)
         self.start = start
         self.members = members
         self.size = size
@@ -539,7 +540,7 @@ def plan(mediators: list, batcher: Batcher, device: Any, copies: bool = False) -
     """
     # Row scoping other than the plain dim-0 stack (diffusion's guidance doubling)
     # is not a view of adjacent rows.
-    if not batcher.batching or type(batcher)._narrow_tensor is not Batcher._narrow_tensor:
+    if not batcher.batching or type(batcher) not in (Batcher, PaddedBatcher):
         return None
 
     runs: list[tuple[list, set]] = []
@@ -654,7 +655,7 @@ class FusedMediator(Mediator):
         self._held = dict(first.lcls)
         self.members = len(run)
         own = first.batch_group
-        self.batch_group = Rows(own[0], len(run), own[1], *((own.tokens, own.padded, own.side) if isinstance(own, Span) else ()))
+        self.batch_group = Rows(own[0], len(run), own[1], *((own.tokens, own.side) if isinstance(own, Span) else ()))
         self.level = functorch._vmap_increment_nesting(self.members, "different")
         self.layer = functorch.pop_dynamic_layer_stack()
         self.lifted: dict[int, tuple] = {}
@@ -842,13 +843,20 @@ class FusedMediator(Mediator):
         """
         rows, level = self.batch_group, self.level
         members, size = rows.members, rows.size
-        if start is None:
+        own = start is None
+        if own:
             start = rows.start
 
         def wrap(tensor: torch.Tensor) -> torch.Tensor:
             if tensor.dim() == 0 or tensor.shape[0] != total:
                 return tensor
-            view = rows.unpad(tensor.narrow(0, start, members * size)).unflatten(0, (members, size))
+            if own:
+                # The run's batcher cuts the members' rows, and their tokens
+                # when the batch was padded.
+                view = self.interleaver.batcher._narrow_tensor(tensor, rows)
+            else:
+                view = tensor.narrow(0, start, members * size)
+            view = view.unflatten(0, (members, size))
             # Marked as `Batcher._narrow_tensor` marks an invoke's rows: a view
             # the model does not compute on, whose gradient is read off the
             # model's tensor (see intervention/backward.py).

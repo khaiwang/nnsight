@@ -25,7 +25,7 @@ session in that order.
 
 Inputs that differ only in length share a forward too: the model pads the
 shorter ones, and each block is served its values with the padding cut away
-(`nnsight.intervention.batching.Span`), so it sees the tensors it sees alone
+(`nnsight.intervention.padding.PaddedBatcher`), so it sees the tensors it sees alone
 and its position indices mean what they mean alone.
 
 A loop is run this way only when its source shows that an iteration does not
@@ -57,7 +57,8 @@ from greenlet import GreenletExit, getcurrent, greenlet
 from ..tracing.tracer import Tracer, push_result
 from ..tracing.util import Scope
 from . import fusion
-from .batching import Span
+from .batching import Batcher
+from .padding import PaddedBatcher
 from .interleaver import Mediator
 from .tracer import InterleavingTracer
 
@@ -508,10 +509,10 @@ def merge(tracers: list, fuse: bool, paddings: list) -> bool:
         padded = max(tokens for tokens, _ in paddings)
         # A value's token dimensions are told from its others by their length,
         # so that length cannot be one the model's own dimensions have.
-        if padded in _sizes(envoy._module):
+        if padded in _sizes(envoy._module) or envoy._batcher_class is not Batcher:
             return False
     for fused in (True, False) if fuse else (False,):
-        batcher = envoy._batcher_class(envoy, {})
+        batcher = envoy._batcher_class(envoy, {}) if padded is None else PaddedBatcher(envoy, {})
         shared: dict = {}
         mediators = []
         snapshots: list = []
@@ -527,7 +528,7 @@ def merge(tracers: list, fuse: bool, paddings: list) -> bool:
                 mediators.append(mediator)
             if padded is not None:
                 for mediator, (tokens, side) in zip(mediators, paddings):
-                    mediator.batch_group = Span(*mediator.batch_group, tokens, padded, side)
+                    mediator.batch_group = batcher.span(mediator.batch_group, tokens, side)
             containers = fusion._containers(mediators)
             if containers is None:
                 return False
