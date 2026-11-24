@@ -41,11 +41,30 @@ containers, and runs the whole trace again with one worker per invoke
 (`InterleavingTracer.execute`); the block is remembered in `UNFUSABLE` so later
 traces do not try it again.
 
-Off by default: ``CONFIG.APP.FUSE`` (or ``NNSIGHT_FUSE=1``).
+A fused worker runs the block once, so a block is fused only when one run can
+stand in for a run per invoke. `Uses` reads the block's source, and these keep a
+worker per invoke: assigning an attribute of a captured object that is not an
+envoy (``tally.count += 1``), calling a mutating method other than ``append`` on
+a captured list, dict or set, turning a per-invoke number into text, and any
+block of the trace reading a captured container that a fused block appends to
+or assigns into. A function the block calls is not inspected: one that changes
+state outside the block is run once.
+
+Off by default: ``CONFIG.APP.FUSE`` (or ``NNSIGHT_FUSE=1``). The tracer records
+the switch where the trace is written and is pickled with it, so a remote trace
+is fused in the process that runs it (an NDIF model actor) when its client set
+the switch. A tracer whose interleaver is a subclass (NDIF's sandbox runner,
+which serves values over a socket) is never fused.
+
+Values can differ from the per-invoke run in the last bits: a module the block
+calls (``lm_head``) is called on all the invokes' rows at once, and a batched
+matrix product does not round like the row-by-row ones.
 """
 
 from __future__ import annotations
 
+import ast
+import weakref
 from types import CodeType
 from typing import Any, Optional
 
@@ -60,8 +79,9 @@ from .batching import Batcher
 from .cache import CacheView
 from .interleaver import EarlyStopException, Event, Mediator
 
-#: Blocks that failed fused and then ran with one worker per invoke.
-UNFUSABLE: set[CodeType] = set()
+#: Blocks that failed fused and then ran with one worker per invoke. Held weakly,
+#: like the two caches below: a server compiles a new block for every request.
+UNFUSABLE: weakref.WeakSet = weakref.WeakSet()
 
 #: A block naming any of these keeps one worker per invoke. ``print`` and
 #: ``breakpoint`` run once under fusion where the per-invoke workers run them once
@@ -76,7 +96,7 @@ REFUSED_NAMES = frozenset(
 #: one is not fused: tracking copies a dict once per visit.
 MAX_TRACKED = 4096
 
-_NAMES: dict[CodeType, frozenset] = {}
+_NAMES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def names(code: CodeType) -> frozenset:
@@ -93,6 +113,163 @@ def names(code: CodeType) -> frozenset:
                 found |= names(const)
         known = _NAMES[code] = frozenset(found)
     return known
+
+
+#: Methods that change a list, dict or set in place. ``append`` is not here: what
+#: a block appends to a captured list is split per member afterwards (`settle`).
+MUTATING = frozenset(
+    {"add", "extend", "insert", "pop", "remove", "clear", "update", "setdefault", "popitem", "sort", "reverse", "discard"}
+)
+
+
+class Uses(ast.NodeVisitor):
+    """How a block's source uses the names it mentions.
+
+    A fused worker runs the block once, so anything the block does besides tensor
+    math, ``captured_list.append(...)`` and ``captured_dict[key] = ...`` happens
+    once where the per-invoke workers do it once each. `plan` reads this to keep
+    such blocks on a worker per invoke.
+
+    Attributes:
+        written: Names appended to or assigned into by subscript.
+        read: Names loaded for any other reason.
+        bound: Names the block binds itself (so not captured ones).
+        stored: Names at the root of an attribute the block assigns (``x.n = ...``).
+        mutated: Names a `MUTATING` method is called on.
+        formats: Whether the block turns anything into text (an f-string,
+            ``str``, ``repr``, ``format``): a per-invoke number lifted to a
+            batched tensor would print as the batch.
+    """
+
+    def __init__(self, node: ast.AST) -> None:
+        self.written: set[str] = set()
+        self.read: set[str] = set()
+        self.bound: set[str] = set()
+        self.stored: set[str] = set()
+        self.mutated: set[str] = set()
+        self.formats = False
+        for statement in node.body:
+            self.visit(statement)
+
+    @staticmethod
+    def root(node: ast.AST) -> Optional[str]:
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            node = node.value
+        return node.id if isinstance(node, ast.Name) else None
+
+    def visit_Name(self, node: ast.Name) -> None:
+        (self.read if isinstance(node.ctx, ast.Load) else self.bound).add(node.id)
+
+    def visit_arg(self, node: ast.arg) -> None:
+        self.bound.add(node.arg)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr) -> None:
+        self.formats = True
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if isinstance(node.ctx, ast.Load):
+            return self.generic_visit(node)
+        self.visit(node.slice)
+        if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Store):
+            self.written.add(node.value.id)
+        else:
+            # ``del x[k]`` or ``x[i][j] = v``: reads what it writes.
+            name = self.root(node)
+            if name is not None:
+                self.written.add(name)
+            self.visit(node.value)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if not isinstance(node.ctx, ast.Load):
+            name = self.root(node)
+            if name is not None:
+                self.stored.add(name)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        # ``x[k] += v`` reads the entry it writes.
+        name = self.root(node.target)
+        if name is not None and not isinstance(node.target, ast.Name):
+            self.read.add(name)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in ("str", "repr", "format"):
+            self.formats = True
+        if isinstance(func, ast.Attribute):
+            if func.attr == "format":
+                self.formats = True
+            if isinstance(func.value, ast.Name):
+                if func.attr == "append":
+                    self.written.add(func.value.id)
+                    for child in [*node.args, *node.keywords]:
+                        self.visit(child)
+                    return
+                if func.attr in MUTATING:
+                    self.mutated.add(func.value.id)
+        self.generic_visit(node)
+
+
+_USES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _captured(mediator: Mediator, name: str, uses: Uses) -> Any:
+    """What ``name`` is bound to outside the block, or `_ABSENT` (unbound, or the block binds it)."""
+    if name in uses.bound:
+        return _ABSENT
+    try:
+        return mediator.lcls[name]
+    except KeyError:
+        return _ABSENT
+
+
+_ABSENT = object()
+
+
+def _runs_once(mediator: Mediator) -> bool:
+    """Whether the block's own source does only what one run can stand in for."""
+    if mediator.node is None:
+        return False
+    uses = _USES.get(mediator.code)
+    if uses is None:
+        uses = _USES[mediator.code] = Uses(mediator.node)
+    from .envoy import Envoy
+
+    for name in uses.stored:
+        value = _captured(mediator, name, uses)
+        if value is not _ABSENT and not isinstance(value, Envoy):
+            return False
+    return not any(
+        isinstance(_captured(mediator, name, uses), (list, dict, set)) for name in uses.mutated
+    )
+
+
+def _reads_what_is_written(mediators: list, fused: list) -> bool:
+    """Whether any block of the trace reads a container a fused block writes.
+
+    Until the run is over such a container holds one batched entry where each
+    invoke's worker would have left its own.
+    """
+    written = set()
+    for mediator in fused:
+        uses = _USES[mediator.code]
+        for name in uses.written:
+            value = _captured(mediator, name, uses)
+            if isinstance(value, (list, dict)):
+                written.add(id(value))
+    for mediator in mediators:
+        if mediator.node is None:
+            # Not a block with source to inspect (the trace's own body run as one
+            # invoke never shares a trace with fused invokes).
+            continue
+        uses = _USES.get(mediator.code)
+        if uses is None:
+            uses = _USES[mediator.code] = Uses(mediator.node)
+        if any(id(_captured(mediator, name, uses)) in written for name in uses.read):
+            return True
+    return False
 
 
 class Rows:
@@ -177,6 +354,8 @@ def _join(run: list, mediator: Mediator, differing: set) -> bool:
         if alike is None:
             return False
         if not alike:
+            if not isinstance(dict.__getitem__(first.lcls, name), torch.Tensor) and _USES[first.code].formats:
+                return False
             found.add(name)
     differing |= found
     return True
@@ -285,6 +464,7 @@ def plan(mediators: list, batcher: Batcher, device: Any) -> Optional[Attempt]:
             and not mediator.copy
             and mediator.code not in UNFUSABLE
             and not (names(mediator.code) & REFUSED_NAMES)
+            and _runs_once(mediator)
         )
         if eligible and current is not None and _join(current[0], mediator, current[1]):
             current[0].append(mediator)
@@ -293,6 +473,8 @@ def plan(mediators: list, batcher: Batcher, device: Any) -> Optional[Attempt]:
         runs.append(current if current is not None else ([mediator], set()))
 
     if all(len(run) == 1 for run, _ in runs):
+        return None
+    if _reads_what_is_written(mediators, [run[0] for run, _ in runs if len(run) > 1]):
         return None
     containers = _containers(mediators)
     if containers is None:

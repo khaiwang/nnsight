@@ -46,10 +46,11 @@ class AppConfig(BaseModel):
     #: [`nnsight._c.backtrace`][nnsight._c.backtrace]). Only glibc/x86-64 Linux is affected. Turn off
     #: with ``NNSIGHT_DISABLE_CPP_BACKTRACE=0``.
     DISABLE_CPP_BACKTRACE: bool = True
-    #: Whether a local trace runs adjacent invokes that carry the same block as
-    #: one worker under ``torch.vmap`` instead of one worker per invoke (see
-    #: [`nnsight.intervention.fusion`][nnsight.intervention.fusion]). A block vmap
-    #: cannot run is rerun with a worker per invoke. Also enabled by
+    #: Whether a trace runs adjacent invokes that carry the same block as one
+    #: worker under ``torch.vmap`` instead of one worker per invoke (see
+    #: [`nnsight.intervention.fusion`][nnsight.intervention.fusion]). Read where
+    #: the trace is written; a remote trace carries it to the server. A block
+    #: vmap cannot run is rerun with a worker per invoke. Also enabled by
     #: ``NNSIGHT_FUSE=1``.
     FUSE: bool = False
 

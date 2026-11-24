@@ -290,3 +290,95 @@ def test_off_by_default(tower, monkeypatch):
             with tracer.invoke(x):
                 out = tower.output.save()
     assert not called and out.shape[0] == 1
+
+
+class _Tally:
+    def __init__(self):
+        self.count = 0
+
+
+def _attribute_write(tower, x, tracer, shared):
+    with tracer.invoke(x):
+        shared["tally"].count += 1
+        shared["out"].append(tower.output.save())
+
+
+def _set_add(tower, x, tracer, shared):
+    seen = shared["seen"]
+    with tracer.invoke(x):
+        seen.add(len(seen))
+        shared["out"].append(tower.output.save())
+
+
+def _reads_the_list_it_appends_to(tower, x, tracer, shared):
+    out = shared["out"]
+    with tracer.invoke(x):
+        out.append(hidden(tower.blocks[0].output)[:, 0].clone())
+        out.append(tower.output * len(out))
+
+
+def _number_as_text(tower, x, tracer, shared):
+    position = shared["position"]
+    with tracer.invoke(x):
+        shared["out"].append(str(position))
+        shared["out"].append(tower.output[:, position].save())
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "block", [_attribute_write, _set_add, _reads_the_list_it_appends_to, _number_as_text], ids=lambda fn: fn.__name__
+)
+def test_block_that_one_run_cannot_stand_in_for_keeps_a_worker_per_invoke(tower, both, block):
+    xs = inputs(tower, 4)
+
+    def fn():
+        shared = {"tally": _Tally(), "seen": set(), "out": []}
+        with tower.trace() as tracer:
+            for position, x in enumerate(xs):
+                shared["position"] = position
+                block(tower, x, tracer, shared)
+        return shared["tally"].count, sorted(shared["seen"]), shared["out"]
+
+    plain, fused, made = both(fn)
+    assert not made and same(plain, fused)
+
+
+@torch.no_grad()
+def test_serialized_trace_is_fused_where_it_runs(gpt2, monkeypatch):
+    from nnsight.tracing.backend import Backend
+    from nnsight.schema.request import RequestModel
+
+    prompts = ["The Eiffel Tower is in the city of", "Hello", "Madison Square Garden is located in"]
+    made, frames = [], []
+    plan = fusion.plan
+
+    def recording(*args, **kwargs):
+        attempt = plan(*args, **kwargs)
+        if attempt is not None:
+            made.extend(attempt.fused)
+        return attempt
+
+    monkeypatch.setattr(fusion, "plan", recording)
+
+    class Server(Backend):
+        """Runs the deserialized tracer, as an NDIF model actor does, with the switch off there."""
+
+        def __call__(self, tracer):
+            blob = RequestModel.serialize(tracer)
+            monkeypatch.setattr(CONFIG.APP, "FUSE", False)
+            remote = RequestModel.deserialize(blob, gpt2._remoteable_persistent_objects())
+            remote.execute(remote.info.code)
+            frames.append(remote.info.frame.f_locals)
+
+    for asked in (False, True):
+        monkeypatch.setattr(CONFIG.APP, "FUSE", asked)
+        with gpt2.trace(backend=Server()) as tracer:
+            logits = list().save()
+            for prompt in prompts:
+                with tracer.invoke(prompt):
+                    logits.append(gpt2.lm_head(gpt2.transformer.ln_f(gpt2.transformer.h[3].output[:, -1])))
+        assert len(made) == (1 if asked else 0)
+
+    plain, fused = (frame["logits"] for frame in frames)
+    assert made[0].members == 3 and len(fused) == 3
+    assert all(torch.allclose(a, b, atol=1e-4) for a, b in zip(plain, fused))

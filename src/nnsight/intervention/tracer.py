@@ -38,7 +38,7 @@ from .barrier import Barrier
 from .batching import Batcher
 from .cache import Cache, CacheView
 from .eproperty import eproperty
-from .interleaver import EarlyStopException, Mediator
+from .interleaver import EarlyStopException, Interleaver, Mediator
 from .iterator import Iterations
 
 if TYPE_CHECKING:
@@ -92,6 +92,14 @@ class InterleavingTracer(Tracer):
         # The fused run of this trace's invokes, when `CONFIG.APP.FUSE` found
         # any to fuse (see intervention/fusion.py); None otherwise.
         self.attempt: Any = None
+        # The switch as set where the trace was written. It is pickled with the
+        # tracer, so a remote trace is fused on the server when its client asked.
+        from ..schema.config import CONFIG
+
+        self.fuse = CONFIG.APP.FUSE
+
+    #: A tracer pickled by a client without the switch.
+    fuse = False
 
     #: Whether this tracer may fuse invokes. A scan runs on fake tensors, which
     #: the vmap level a fused worker runs under does not carry.
@@ -298,7 +306,14 @@ class InterleavingTracer(Tracer):
         """
         from ..schema.config import CONFIG
 
-        if not (CONFIG.APP.FUSE and self.fuses):
+        # The interleaver of an NDIF sandbox runner is a subclass that serves
+        # values over a socket: a fused worker's view of the model's tensor
+        # means nothing there, so only the plain one fuses.
+        if not (
+            (self.fuse or CONFIG.APP.FUSE)
+            and self.fuses
+            and type(self.envoy.interleaver) is Interleaver
+        ):
             return self.run(code, fuse=False)
         try:
             return self.run(code, fuse=True)
