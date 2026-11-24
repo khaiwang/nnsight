@@ -700,6 +700,15 @@ class Envoy:
         """
         return 1 if (inputs or kwargs) else 0
 
+    def _padding(self, args: tuple, kwargs: dict) -> "tuple[int, str] | None":
+        """How `_batch` pads one invoke's prepared input beside longer ones.
+
+        ``(tokens, side)``: the input's length along the dimension `_batch`
+        pads, and the side it pads on. ``None`` (the base default) for a model
+        whose `_batch` does not pad.
+        """
+        return None
+
     def _batch(self, invokes: list[tuple], fn: Any) -> tuple:
         """Combine invokes' inputs into one ``(args, kwargs)`` for ``fn``.
 

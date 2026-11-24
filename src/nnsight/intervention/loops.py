@@ -23,8 +23,10 @@ about to execute and parks there (`park`). When all of a chunk have parked,
 order; each finishes its body, and the names it bound are written to the
 session in that order.
 
-Only inputs of one shape share a forward, so nothing is padded: a block sees
-the tensors it sees alone, and its position indices mean what they mean alone.
+Inputs that differ only in length share a forward too: the model pads the
+shorter ones, and each block is served its values with the padding cut away
+(`nnsight.intervention.batching.Span`), so it sees the tensors it sees alone
+and its position indices mean what they mean alone.
 
 A loop is run this way only when its source shows that an iteration does not
 depend on the one before it (`Loop`): no name is read before the iteration
@@ -55,6 +57,7 @@ from greenlet import GreenletExit, getcurrent, greenlet
 from ..tracing.tracer import Tracer, push_result
 from ..tracing.util import Scope
 from . import fusion
+from .batching import Span
 from .interleaver import Mediator
 from .tracer import InterleavingTracer
 
@@ -400,25 +403,32 @@ def park(tracer: Any) -> bool:
     return iteration.parent.switch(tracer) is DONE
 
 
-def signature(tracer: Any) -> Any:
+def signature(tracer: Any) -> Optional[tuple]:
     """What two traces must share for one forward to run both, or ``None`` for a trace that runs alone.
 
-    The model, the method, the block, and the shape of every tensor of the
-    input as the model prepares it, so inputs that share a forward need no
-    padding. A prompt still in text has no known length where the model's
-    tokenizer is in another process, and runs alone there.
+    ``(key, padding)``. The key is the model, the method, the block, and the
+    shape of every tensor of the input as the model prepares it, leaving out
+    the number of tokens when the model says how it pads (`Envoy._padding`,
+    returned as ``padding``): inputs that differ only there share a forward,
+    the shorter ones padded. A prompt still in text has no known length where
+    the model's tokenizer is in another process, and runs alone there.
     """
     envoy = tracer.envoy
     if type(tracer) is not InterleavingTracer or not envoy._batch_size(*tracer.args, **tracer.kwargs):
         return None
     try:
         prepared = envoy._batch([(tracer.args, tracer.kwargs)], tracer.fn)
+        padding = envoy._padding(*prepared)
     except Exception:
-        prepared = (tracer.args, tracer.kwargs)
+        prepared, padding = (tracer.args, tracer.kwargs), None
+    tokens = None if padding is None else padding[0]
 
     def shape(value: Any) -> Any:
         if isinstance(value, torch.Tensor):
-            return (tuple(value.shape), value.dtype)
+            sizes = tuple(value.shape)
+            if tokens is not None and len(sizes) > 1 and sizes[1] == tokens:
+                sizes = (sizes[0], None, *sizes[2:])
+            return (sizes, value.dtype)
         if isinstance(value, str):
             raise ValueError("text of unknown length")
         if isinstance(value, (list, tuple)):
@@ -429,9 +439,22 @@ def signature(tracer: Any) -> Any:
 
     try:
         # A bound method equals another of the same object and function.
-        return (id(envoy), tracer.fn, tracer.info.code, shape(prepared))
+        return (id(envoy), tracer.fn, tracer.info.code, shape(prepared)), padding
     except ValueError:
         return None
+
+
+_SIZES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _sizes(module: Any) -> frozenset:
+    """Every dimension of every parameter and buffer of ``module``: the lengths a padded input must not have."""
+    known = _SIZES.get(module)
+    if known is None:
+        known = _SIZES[module] = frozenset(
+            size for tensor in [*module.parameters(), *module.buffers()] for size in tensor.shape
+        )
+    return known
 
 
 def _outside(tracer: Any) -> Optional[bool]:
@@ -466,16 +489,27 @@ def _outside(tracer: Any) -> Optional[bool]:
     return found
 
 
-def merge(tracers: list, fuse: bool) -> bool:
+def merge(tracers: list, fuse: bool, paddings: list) -> bool:
     """Run the blocks of ``tracers`` as the invokes of one trace; say whether that worked.
 
     Each block's results are pushed to its own iteration. On any failure the
     containers the blocks can reach are put back and nothing is pushed.
+
+    ``paddings`` holds each trace's ``(tokens, side)`` (`signature`). When the
+    traces differ in length the model pads the shorter inputs, and each block
+    is served its values without the padding (`Span`).
     """
     lead = tracers[0]
     envoy = lead.envoy
     interleaver = envoy.interleaver
     glbls = lead.info.frame.f_locals.glbls
+    padded = None
+    if len({padding for padding in paddings}) > 1:
+        padded = max(tokens for tokens, _ in paddings)
+        # A value's token dimensions are told from its others by their length,
+        # so that length cannot be one the model's own dimensions have.
+        if padded in _sizes(envoy._module):
+            return False
     for fused in (True, False) if fuse else (False,):
         batcher = envoy._batcher_class(envoy, {})
         shared: dict = {}
@@ -491,6 +525,9 @@ def merge(tracers: list, fuse: bool) -> bool:
                 mediator = Mediator(tracer.info.code, glbls, lcls, node=tracer.node, shared=shared)
                 mediator.batch_group = batcher.add(*tracer.args, **tracer.kwargs)
                 mediators.append(mediator)
+            if padded is not None:
+                for mediator, (tokens, side) in zip(mediators, paddings):
+                    mediator.batch_group = Span(*mediator.batch_group, tokens, padded, side)
             containers = fusion._containers(mediators)
             if containers is None:
                 return False
@@ -592,14 +629,17 @@ class Driver:
             if failure is None:
                 outside = _outside(tracers[0])
                 if outside is not None:
-                    for group in self.groups(tracers, ordered=outside):
+                    keys = [signature(tracer) for tracer in tracers]
+                    for group in self.groups(keys, ordered=outside):
                         if outside:
                             # The blocks write into lists the session holds: run
                             # the traces and finish the iterations in order.
                             for position in range(finished, group[0]):
                                 self.finish(iterations[position], ran[position])
                             finished = max(finished, group[0])
-                        if len(group) > 1 and merge([tracers[position] for position in group], fuse=True):
+                        if len(group) > 1 and merge(
+                            [tracers[position] for position in group], True, [keys[position][1] for position in group]
+                        ):
                             for position in group:
                                 ran[position] = True
             for position in range(finished, len(iterations)):
@@ -614,27 +654,35 @@ class Driver:
                     iteration.throw(GreenletExit)
 
     @staticmethod
-    def groups(tracers: list, ordered: bool) -> list:
-        """Positions of traces that can share a forward: by `signature`, adjacent ones only when ``ordered``."""
+    def groups(keys: list, ordered: bool) -> list:
+        """Positions of traces that can share a forward, from the `signature` of each.
+
+        Adjacent ones only when ``ordered``. Otherwise each group is put in
+        order of length, so that traces of one length are neighbours in the
+        batch and their blocks can run as one worker.
+        """
         found: list[list] = []
         index: dict[Any, list] = {}
         previous = None
-        for position, tracer in enumerate(tracers):
-            key = signature(tracer)
+        for position, key in enumerate(keys):
             if key is None:
                 found.append([position])
                 previous = None
             elif ordered:
-                if key == previous:
+                if key[0] == previous:
                     found[-1].append(position)
                 else:
                     found.append([position])
-                previous = key
-            elif key in index:
-                index[key].append(position)
+                previous = key[0]
+            elif key[0] in index:
+                index[key[0]].append(position)
             else:
-                index[key] = [position]
-                found.append(index[key])
+                index[key[0]] = [position]
+                found.append(index[key[0]])
+        if not ordered:
+            for group in found:
+                if len(group) > 1 and keys[group[0]][1] is not None:
+                    group.sort(key=lambda position: keys[position][1][0])
         return found
 
     def finish(self, iteration: Iteration, ran: bool) -> None:

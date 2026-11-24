@@ -545,8 +545,44 @@ def test_serialized_session_loop_runs_together_where_it_runs(gpt2, monkeypatch):
                 kept.append(logits)
 
     (plain, alone), (fused, together) = frames
-    assert alone == [1, 1, 1, 1] and sorted(together) == [1, 3]
-    assert all(torch.allclose(a, b, atol=1e-4) for a, b in zip(plain, fused))
+    # The prompt of another length is padded into the same forward.
+    assert alone == [1, 1, 1, 1] and together == [4]
+    assert all(torch.allclose(a, b, atol=1e-3) for a, b in zip(plain, fused))
+
+
+@torch.no_grad()
+def test_session_loop_over_prompts_of_different_lengths_serves_each_block_its_own_tokens(gpt2, both):
+    """Indices from the start and from the end, a reduction over tokens and an edit of one position."""
+    prompts = ["The capital of France is", "one two three", "Madison Square Garden is in the city of", "The capital of Spain is", "Hello"]
+    seen = []
+    hook = gpt2._module.transformer.wte.register_forward_hook(lambda module, args, output: seen.append(output.shape[0]))
+
+    def fn():
+        del seen[:]
+        with gpt2.session():
+            kept = []
+            for prompt in prompts:
+                with gpt2.trace(prompt):
+                    hidden = gpt2.transformer.h[2].output
+                    first, last, mean, tokens = hidden[0, 0], hidden[0, -1], hidden[0].mean(0), hidden.shape[1]
+                    gpt2.transformer.h[3].output[0, 0] *= 0.5
+                    attention = gpt2.transformer.h[4].attn.output[0].shape
+                    logits = gpt2.lm_head.output[0, -1]
+                kept.append((first, last, mean, tokens, tuple(attention), logits))
+            kept.save()
+        return kept, list(seen)
+
+    try:
+        (plain, alone), (fused, together), made = both(fn)
+    finally:
+        hook.remove()
+    assert alone == [1] * 5 and together == [5]
+    assert [entry[3] for entry in fused] == [entry[3] for entry in plain] and len(set(entry[3] for entry in plain)) > 2
+    assert [entry[4] for entry in fused] == [entry[4] for entry in plain]
+    for index in (0, 1, 2, 5):
+        assert all(torch.allclose(a[index], b[index], atol=1e-3) for a, b in zip(plain, fused)), index
+    # The two prompts of one length ran as one worker.
+    assert [worker.members for worker in made] == [2]
 
 
 # --- backward inside a fused block ----------------------------------------------
