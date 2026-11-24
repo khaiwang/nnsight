@@ -72,8 +72,12 @@ class Barrier:
 
     def __call__(self) -> None:
         """Wait here until every block this barrier waits for has arrived."""
-        self._waiting.append(Mediator.current("tracer.barrier()"))
-        if len(self._waiting) < self.n:
+        current = Mediator.current("tracer.barrier()")
+        current.checkpoint()
+        self._waiting.append(current)
+        # Counted in invokes: a worker running one block for a run of invokes
+        # arrives for all of them at once.
+        if sum(mediator.members for mediator in self._waiting) < self.n:
             Mediator.barrier()
             return
         # Last one in: let the others go, then carry on without waiting. Each
@@ -82,7 +86,7 @@ class Barrier:
         waiting, self._waiting = self._waiting[:-1], []
         for other in waiting:
             try:
-                other.pending = other.switch()
+                current.release(other)
             except BaseException as exception:
                 # The released block raised (its exception surfaces out of the
                 # switch, here). Record it on the block that raised it. Under a

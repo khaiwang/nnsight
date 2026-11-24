@@ -326,6 +326,33 @@ class CacheView:
         at = "root" if path is None else repr(path)
         return f"CacheView({at}, cached={self.keys()})"
 
+    def _split(self, members: int, size: int) -> list["CacheView"]:
+        """This view as one per member of a fused worker (see intervention/fusion.py).
+
+        A cache such a worker opens records its members' rows stacked on dim 0,
+        ``size`` rows each; every member's view holds its own rows of each entry.
+        A tensor without those rows was recorded whole and stays whole.
+        """
+        import copy
+
+        rows = members * size
+        views = []
+        for member in range(members):
+
+            def own(tensor: torch.Tensor) -> torch.Tensor:
+                if tensor.dim() == 0 or tensor.shape[0] != rows:
+                    return tensor
+                return tensor.narrow(0, member * size, size)
+
+            cache = copy.copy(self._cache)
+            cache._open = {}
+            cache.entries = {
+                path: [Entry(apply(entry.output, own, torch.Tensor), apply(entry.inputs, own, torch.Tensor)) for entry in entries]
+                for path, entries in self._cache.entries.items()
+            }
+            views.append(CacheView(cache, self._envoy, self._path))
+        return views
+
     def _child(self, name: str) -> Any:
         """Resolve one path component to a child envoy, alias- and index-aware.
 

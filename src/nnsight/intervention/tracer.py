@@ -89,6 +89,13 @@ class InterleavingTracer(Tracer):
         # their inputs to it through self.tracer.batcher. interleave() registers it
         # on the interleaver for the run so handle() can narrow per invoke.
         self.batcher: Batcher | None = None
+        # The fused run of this trace's invokes, when `CONFIG.APP.FUSE` found
+        # any to fuse (see intervention/fusion.py); None otherwise.
+        self.attempt: Any = None
+
+    #: Whether this tracer may fuse invokes. A scan runs on fake tensors, which
+    #: the vmap level a fused worker runs under does not carry.
+    fuses = True
 
     def __exit__(
         self,
@@ -111,6 +118,7 @@ class InterleavingTracer(Tracer):
             self.args = ()
             self.kwargs = {}
             self.batcher = None
+            self.attempt = None
 
     def stop(self) -> None:
         """Halt the model run as soon as this point is reached.
@@ -278,6 +286,40 @@ class InterleavingTracer(Tracer):
         return Invoker(self, *args, **kwargs)
 
     def execute(self, code: CodeType) -> None:
+        """Run the trace; with `CONFIG.APP.FUSE`, try it with fused workers first.
+
+        A fused worker runs one block once for a run of invokes under vmap. If
+        any block of such a trace raises (Python control flow on tensor data,
+        ``.item()``, an op vmap has no rule for, a name another block was to
+        bind), nothing the run did is kept: the containers the blocks could
+        reach are put back, and the whole trace runs again from its inputs with
+        one worker per invoke, which either succeeds or raises the block's own
+        error. If it succeeds, the fused blocks are remembered as ones not to fuse.
+        """
+        from ..schema.config import CONFIG
+
+        if not (CONFIG.APP.FUSE and self.fuses):
+            return self.run(code, fuse=False)
+        try:
+            return self.run(code, fuse=True)
+        except BaseException as exception:
+            attempt, self.attempt = self.attempt, None
+            if attempt is None:
+                raise
+            if not attempt.failed(exception):
+                # Not a block's error (the model's own, or a location the run
+                # never reached): it stands. Leave captured containers as the
+                # per-invoke workers would have, one entry per invoke.
+                try:
+                    attempt.settle()
+                except Exception:
+                    attempt.rollback()
+                raise
+            attempt.rollback()
+        self.run(code, fuse=False)
+        attempt.refuse()
+
+    def run(self, code: CodeType, fuse: bool) -> None:
         """Run the captured trace body interleaved with the (possibly batched) model call.
 
         Two shapes, distinguished by whether ``trace()`` itself got input:
@@ -328,6 +370,13 @@ class InterleavingTracer(Tracer):
                         "`with tracer.invoke(...)` block"
                     )
 
+            if fuse:
+                from . import fusion
+
+                self.attempt = fusion.plan(interleaver.mediators, self.batcher, self.envoy.device)
+                if self.attempt is not None:
+                    interleaver.mediators = self.attempt.mediators
+
             # The workers to push results from, snapshotted before interleave
             # prepends the whole-batch edit workers and cancel() clears the list.
             mediators = list(interleaver.mediators)
@@ -338,7 +387,7 @@ class InterleavingTracer(Tracer):
             # snapshot of the frame, so pushing it whole would put the old value
             # back over a sibling's rebind.
             for mediator in mediators:
-                push_result(frame, mediator.lcls.writes())
+                push_result(frame, mediator.writes())
         finally:
             # interleave clears the interleaver on its way out; do it here too so a
             # failure before interleave doesn't leave workers/batcher behind.
@@ -383,6 +432,8 @@ class ScanningTracer(InterleavingTracer):
     asks for a real number (``float(...)``, ``.numpy()``, or an op mixing it with a
     real tensor), which is usually far from where it came from.
     """
+
+    fuses = False
 
     def execute(self, code: CodeType) -> None:
         """Run [`InterleavingTracer.execute`][nnsight.intervention.tracer.InterleavingTracer.execute] under a fake-tensor mode.

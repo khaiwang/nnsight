@@ -46,6 +46,12 @@ class AppConfig(BaseModel):
     #: [`nnsight._c.backtrace`][nnsight._c.backtrace]). Only glibc/x86-64 Linux is affected. Turn off
     #: with ``NNSIGHT_DISABLE_CPP_BACKTRACE=0``.
     DISABLE_CPP_BACKTRACE: bool = True
+    #: Whether a local trace runs adjacent invokes that carry the same block as
+    #: one worker under ``torch.vmap`` instead of one worker per invoke (see
+    #: [`nnsight.intervention.fusion`][nnsight.intervention.fusion]). A block vmap
+    #: cannot run is rerun with a worker per invoke. Also enabled by
+    #: ``NNSIGHT_FUSE=1``.
+    FUSE: bool = False
 
 
 def _read_yaml(path: Any) -> dict:
@@ -131,6 +137,10 @@ class Config(BaseModel):
 
         if os.environ.get("NNSIGHT_DEBUG"):
             self.APP.DEBUG = True
+
+        fuse = os.environ.get("NNSIGHT_FUSE")
+        if fuse is not None:
+            self.APP.FUSE = fuse.strip().lower() not in ("0", "false", "no", "off", "")
 
         # Default-on guard; set NNSIGHT_DISABLE_CPP_BACKTRACE to a falsy value to
         # keep torch's C++ backtrace capture (and the greenlet segfault risk).

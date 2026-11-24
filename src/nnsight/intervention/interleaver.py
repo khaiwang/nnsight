@@ -238,6 +238,15 @@ class Mediator:
         # them per worker; None leaves them in the thread's set, which a local
         # trace reads as it exits (see `nnsight.tracing.tracer._saves`).
         self.saves: set[int] | None = None
+        # How many invokes this worker stands for: one, except for a worker that
+        # runs a block once for a run of invokes (see intervention/fusion.py). A
+        # barrier counts arrivals in invokes.
+        self.members = 1
+        # Whether this worker's block raised an error out of `switch`. A trace
+        # that ran fused workers reads it to tell a block's error from the
+        # model's (see intervention/fusion.py). A flag, not the exception: the
+        # exception's traceback holds the block's frame, and through it the model.
+        self.failed = False
 
     def _run(self) -> None:
         """Execute the captured block (the worker greenlet's body).
@@ -408,6 +417,30 @@ class Mediator:
         """
         return bool(self.worker)
 
+    def writes(self) -> dict:
+        """The names this worker's block bound, with their values, once the run is over."""
+        return self.lcls.writes()
+
+    def narrow(self, value: Any) -> Any:
+        """``value`` scoped to this worker's rows, for a cache it opened."""
+        batcher = None if self.interleaver is None else self.interleaver.batcher
+        return value if batcher is None else batcher.narrow(value, self.batch_group)
+
+    def throw(self, error: Any) -> Any:
+        """Raise ``error`` inside the parked worker, unwinding its block."""
+        return self.worker.throw(error)
+
+    def checkpoint(self) -> None:
+        """Note that the block reached a point it waits at for other blocks (a barrier).
+
+        Nothing to do for a worker running one invoke's block; one that stands for
+        several (see intervention/fusion.py) orders what its block did around it.
+        """
+
+    def release(self, other: "Mediator") -> None:
+        """Resume ``other`` from inside this worker's block (a barrier letting it go)."""
+        other.pending = other.switch()
+
     def start(self, interleaver: "Interleaver" = None) -> None:
         """Create the worker greenlet and run it up to its first park.
 
@@ -423,6 +456,7 @@ class Mediator:
         self.counts_at_start = dict(interleaver.counts) if interleaver is not None else {}
         self.caches = []
         self.transform = None
+        self.failed = False
         self.worker = greenlet(run=self._run)
         # Let intervention code reach its own mediator from inside the worker via
         # getcurrent().mediator() — to tag a park with the current iteration
@@ -459,6 +493,7 @@ class Mediator:
             # The exception still propagates, stopping execution immediately.
             if not hasattr(exception, "__intervention_tb__"):
                 exception.__intervention_tb__ = exception.__traceback__
+            self.failed = not isinstance(exception, EarlyStopException)
             raise
 
     def handle(self, provider: str, value: Any) -> Any:
@@ -842,12 +877,7 @@ class Interleaver:
             value = self.batcher.assemble_skip(value)
 
         for mediator, cache, selected in observers:
-            served = (
-                value
-                if self.batcher is None
-                else self.batcher.narrow(value, mediator.batch_group)
-            )
-            cache.observe_selected(selected, served)
+            cache.observe_selected(selected, mediator.narrow(value))
 
         # Back to the piece the model's own forward expects, carrying whatever the
         # workers left behind — so an edit to the assembled tensor reaches the
@@ -881,7 +911,7 @@ class Interleaver:
                 continue
             error, expected = dangling_unwind(mediator)
             try:
-                mediator.worker.throw(error)
+                mediator.throw(error)
             except BaseException as thrown:
                 # `thrown is error` only when the block let the unwind through: a
                 # `finally` that raises something of its own is that error, not a
@@ -912,7 +942,7 @@ class Interleaver:
         for mediator in self.mediators:
             if mediator.alive:
                 try:
-                    mediator.worker.throw(GreenletExit)
+                    mediator.throw(GreenletExit)
                 except BaseException as thrown:
                     warnings.warn(
                         f"An intervention block raised {thrown!r} while it was "
