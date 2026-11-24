@@ -31,9 +31,12 @@ from __future__ import annotations
 
 import functools
 from types import CodeType
+
+import greenlet
 from typing import Any, Callable
 
 import torch
+from torch._C import _functorch as functorch
 
 from ..tracing.tracer import Tracer, WithBlockNotFoundError, push_result
 from .interleaver import Interleaver, Mediator
@@ -76,6 +79,44 @@ def _grad_property(
         # in the graph), recover exactly this view's elements from the base gradient
         # by its own strided geometry, and splice any edit back. Using the base (not a
         # stored parent tensor) keeps the marked view cheap to serialize.
+        if functorch.is_batchedtensor(tensor):
+            # A tensor of a block that runs once for several invokes (see
+            # intervention/fusion.py): batched over them under the block's vmap
+            # level. Autograd knows its storage, which holds every member's
+            # values, so the hook goes there, or on the model's own tensor when
+            # the storage is the view of it the block was served. The gradient
+            # is handed to the block batched the same way.
+            level, bdim = functorch.maybe_get_level(tensor), functorch.maybe_get_bdim(tensor)
+            storage = functorch.get_unwrapped(tensor)
+            geometry = None
+            if getattr(storage, "_nnsight_batch", False) and storage._base is not None:
+                geometry = (storage.shape, storage.stride(), storage.storage_offset())
+                storage = storage._base
+
+            def hook(grad: torch.Tensor) -> torch.Tensor:
+                try:
+                    own = grad if geometry is None else grad.as_strided(*geometry)
+                    offered = functorch._add_batch_dim(own, bdim, level)
+                    served = interleaver.handle(f"{location}.grad", offered)
+                    if served is offered:
+                        return grad
+                    if functorch.is_batchedtensor(served):
+                        edited = functorch.get_unwrapped(served).movedim(functorch.maybe_get_bdim(served), bdim)
+                    else:
+                        # One value for every member.
+                        edited = served.unsqueeze(bdim).expand(own.shape)
+                    if geometry is None:
+                        return edited
+                    updated = grad.clone()
+                    updated.as_strided(*geometry).copy_(edited)
+                    return updated
+                finally:
+                    handle.remove()
+
+            handle = storage.register_hook(hook)
+            hooks.append(handle)
+            return
+
         if getattr(tensor, "_nnsight_batch", False) and tensor._base is not None:
             base = tensor._base
             geometry = (tensor.shape, tensor.stride(), tensor.storage_offset())
@@ -182,7 +223,11 @@ class BackwardTracer(Tracer):
         # can flow from it to anything the block reads. (A requires-grad leaf
         # passes: grad_fn is None there too, but autograd still fires its
         # hook with the incoming gradient.)
-        if not self.tensor.requires_grad:
+        # A loss batched over a fused block's invokes: asked of its storage,
+        # since the batched wrapper does not report what its storage tracks.
+        fused = _fused(self.tensor)
+        tracked = functorch.get_unwrapped(self.tensor) if fused else self.tensor
+        if not tracked.requires_grad:
             raise NotImplementedError(
                 "This tensor does not require grad, so a backward session "
                 "cannot produce gradients: nothing the block reads can ever "
@@ -198,7 +243,24 @@ class BackwardTracer(Tracer):
             )
 
         interleaver = Interleaver()
-        mediator = Mediator(code, frame.f_globals, dict(frame.f_locals))
+        # A loss batched over the invokes of a fused block: one backward of
+        # their sum gives each its own gradient, since no invoke's loss
+        # depends on another's rows. The backward itself is the model's and
+        # runs outside the block's vmap level, which is put back around every
+        # switch into this ``with`` block's body.
+        if fused:
+            from .fusion import Leveled, _physical
+
+            if self.tensor.dim() or self.args or "gradient" in self.kwargs or "inputs" in self.kwargs:
+                raise NotImplementedError(
+                    "A block that runs once for several invokes can only call "
+                    "backward() on one number per invoke, with no gradient or inputs."
+                )
+            loss = _physical(self.tensor).sum()
+            mediator = Leveled(code, frame.f_globals, dict(frame.f_locals), functorch.pop_dynamic_layer_stack())
+        else:
+            loss = self.tensor
+            mediator = Mediator(code, frame.f_globals, dict(frame.f_locals))
         interleaver.mediators.append(mediator)
 
         seen: set[int] = set()
@@ -213,9 +275,12 @@ class BackwardTracer(Tracer):
             # off-thread can't switch back into it. Force single-threaded backward
             # so every hook fires on this thread.
             with interleaver, torch.autograd.set_multithreading_enabled(False):
-                self.fn(self.tensor, *self.args, **self.kwargs)
+                self.fn(loss, *self.args, **self.kwargs)
             interleaver.check_dangling_mediators()
-            push_result(frame, mediator.lcls)
+            # A fused block is handed only what this body bound: every other
+            # name is one it already holds, and it splits what it is handed
+            # per invoke.
+            push_result(frame, mediator.writes() if fused else mediator.lcls)
         finally:
             # A block still parked on a gradient that never arrived (the backward
             # failed first: an OOM, another hook raising) holds the forward's
@@ -225,6 +290,44 @@ class BackwardTracer(Tracer):
             torch.Tensor.grad = original
             for handle in hooks:
                 handle.remove()
+            if fused:
+                functorch.push_dynamic_layer_stack(mediator.layer)
+
+
+def _fused(tensor: torch.Tensor) -> bool:
+    """Whether ``tensor`` is batched over the invokes of the fused block running now."""
+    if not functorch.is_batchedtensor(tensor):
+        return False
+    from .fusion import FusedMediator
+
+    worker = getattr(greenlet.getcurrent(), "mediator", None)
+    return worker is not None and isinstance(worker(), FusedMediator) and worker().level == functorch.maybe_get_level(tensor)
+
+
+_original_requires_grad_ = torch.Tensor.requires_grad_
+
+
+@functools.wraps(_original_requires_grad_)
+def _requires_grad_(tensor: torch.Tensor, requires_grad: bool = True) -> torch.Tensor:
+    """``Tensor.requires_grad_``, which a fused block can call on a value it was served.
+
+    Such a block holds the invokes' rows batched under its vmap level, where
+    torch refuses the call. What each invoke means by it is that the model's
+    tensor carries gradient from here on, so that tensor is marked: the one the
+    block's view was cut from.
+    """
+    if not _fused(tensor):
+        return _original_requires_grad_(tensor, requires_grad)
+    storage = functorch.get_unwrapped(tensor)
+    if getattr(storage, "_nnsight_batch", False) and storage._base is not None:
+        storage = storage._base
+    # torch refuses the call while any vmap level is active, whatever the tensor.
+    layer = functorch.pop_dynamic_layer_stack()
+    try:
+        _original_requires_grad_(storage, requires_grad)
+    finally:
+        functorch.push_dynamic_layer_stack(layer)
+    return tensor
 
 
 _original_backward = torch.Tensor.backward
@@ -265,6 +368,8 @@ def install() -> None:
     """
     if torch.Tensor.backward is not _backward:
         torch.Tensor.backward = _backward
+    if torch.Tensor.requires_grad_ is not _requires_grad_:
+        torch.Tensor.requires_grad_ = _requires_grad_
 
 
 install()

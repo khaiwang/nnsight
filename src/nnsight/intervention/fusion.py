@@ -52,9 +52,21 @@ state outside the block is run once.
 
 Off by default: ``CONFIG.APP.FUSE`` (or ``NNSIGHT_FUSE=1``). The tracer records
 the switch where the trace is written and is pickled with it, so a remote trace
-is fused in the process that runs it (an NDIF model actor) when its client set
-the switch. A tracer whose interleaver is a subclass (NDIF's sandbox runner,
-which serves values over a socket) is never fused.
+is fused in the process that runs it when its client set the switch.
+
+That process may hold no model. NDIF's sandbox runner runs the blocks and
+reaches the model in another process, which hands each worker a copy of its
+rows (`Interleaver.copies`). A fused worker there is one worker to that
+process: it receives all its members' rows in one exchange and batches them
+itself (`FusedMediator.receive`), sends an assignment back as those rows
+(`FusedMediator.send`), and a module it calls is run once for all members by
+the model's process (`Lifted`, `call`). Blocks naming anything in
+`REFUSED_COPIES` keep a worker per invoke there.
+
+``with loss.backward():`` in a fused block runs one backward of the members'
+summed losses and serves each member its gradient (intervention/backward.py).
+The traces of a session loop are run as the invokes of one trace by
+intervention/loops.py.
 
 Values can differ from the per-invoke run in the last bits: a module the block
 calls (``lm_head``) is called on all the invokes' rows at once, and a batched
@@ -77,7 +89,7 @@ from ..tracing.util import Scope
 from ..util import apply
 from .batching import Batcher
 from .cache import CacheView
-from .interleaver import EarlyStopException, Event, Mediator
+from .interleaver import EarlyStopException, Event, Mediator, Pending
 
 #: Blocks that failed fused and then ran with one worker per invoke. Held weakly,
 #: like the two caches below: a server compiles a new block for every request.
@@ -85,11 +97,12 @@ UNFUSABLE: weakref.WeakSet = weakref.WeakSet()
 
 #: A block naming any of these keeps one worker per invoke. ``print`` and
 #: ``breakpoint`` run once under fusion where the per-invoke workers run them once
-#: each; ``backward`` opens a gradient session, which vmap does not carry;
-#: ``hook`` is `Envoy.__call__(hook=True)`, which serves other workers from inside
-#: this one; the rest open a trace inside the block.
+#: each; ``hook`` is `Envoy.__call__(hook=True)`, which serves other workers from
+#: inside this one; the rest open a trace inside the block. ``backward`` is not
+#: here: a fused block's loss is one number per invoke, and one backward of
+#: their sum serves every invoke its gradient (see intervention/backward.py).
 REFUSED_NAMES = frozenset(
-    {"print", "breakpoint", "backward", "hook", "trace", "generate", "scan", "edit", "session", "invoke"}
+    {"print", "breakpoint", "hook", "trace", "generate", "scan", "edit", "session", "invoke"}
 )
 
 #: Captured containers larger than this are not tracked, so a block that reaches
@@ -148,8 +161,29 @@ class Uses(ast.NodeVisitor):
         self.stored: set[str] = set()
         self.mutated: set[str] = set()
         self.formats = False
+        self.repeated: set[str] = set()
+        self._sites: dict[str, int] = {}
+        self._loops = 0
         for statement in node.body:
             self.visit(statement)
+
+    def _write(self, name: str) -> None:
+        """Note one place the block writes into ``name``.
+
+        A name written at two places, or inside a loop, gets more than one
+        entry per run of the block (`repeated`).
+        """
+        self.written.add(name)
+        self._sites[name] = self._sites.get(name, 0) + 1
+        if self._loops or self._sites[name] > 1:
+            self.repeated.add(name)
+
+    def _loop(self, node: ast.AST) -> None:
+        self._loops += 1
+        self.generic_visit(node)
+        self._loops -= 1
+
+    visit_For = visit_While = visit_ListComp = visit_SetComp = visit_DictComp = visit_GeneratorExp = _loop
 
     @staticmethod
     def root(node: ast.AST) -> Optional[str]:
@@ -172,12 +206,12 @@ class Uses(ast.NodeVisitor):
             return self.generic_visit(node)
         self.visit(node.slice)
         if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Store):
-            self.written.add(node.value.id)
+            self._write(node.value.id)
         else:
             # ``del x[k]`` or ``x[i][j] = v``: reads what it writes.
             name = self.root(node)
             if name is not None:
-                self.written.add(name)
+                self._write(name)
             self.visit(node.value)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
@@ -203,7 +237,7 @@ class Uses(ast.NodeVisitor):
                 self.formats = True
             if isinstance(func.value, ast.Name):
                 if func.attr == "append":
-                    self.written.add(func.value.id)
+                    self._write(func.value.id)
                     for child in [*node.args, *node.keywords]:
                         self.visit(child)
                     return
@@ -272,10 +306,13 @@ def _reads_what_is_written(mediators: list, fused: list) -> bool:
     return False
 
 
-class Rows:
+class Rows(list):
     """A fused worker's ``batch_group``: its members' rows in the combined batch.
 
-    Members are adjacent invokes, so their rows are one contiguous range.
+    Members are adjacent invokes, so their rows are one contiguous range. As a
+    list it is that range, ``[start, members * size]``: the ordinary group of a
+    worker that reads all of those rows, which is how a process that only
+    holds the worker's model side scopes it (NDIF's sandbox host).
 
     Attributes:
         start: The first member's first row.
@@ -283,9 +320,8 @@ class Rows:
         size: Rows per member (an invoke may hold a list of prompts).
     """
 
-    __slots__ = ("start", "members", "size")
-
     def __init__(self, start: int, members: int, size: int) -> None:
+        super().__init__([start, members * size])
         self.start = start
         self.members = members
         self.size = size
@@ -293,7 +329,7 @@ class Rows:
     @property
     def flat(self) -> list:
         """The whole range as an ordinary ``[start, size]`` group."""
-        return [self.start, self.members * self.size]
+        return list(self)
 
 
 def _physical(tensor: torch.Tensor) -> torch.Tensor:
@@ -304,6 +340,49 @@ def _physical(tensor: torch.Tensor) -> torch.Tensor:
 def _batched(value: Any) -> bool:
     return isinstance(value, torch.Tensor) and functorch.is_batchedtensor(value)
 
+
+class Lifted:
+    """A fused block's batched tensor on its way to another process.
+
+    A batched tensor means nothing outside the vmap level it was made under, so
+    what crosses is its storage with the members' dimension first.
+    """
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self.tensor = tensor
+
+
+def call(fn: Any, args: tuple, kwargs: dict) -> Any:
+    """Call ``fn`` on arguments a fused block sent from another process.
+
+    `Lifted` arguments are batched over the block's members again, under a vmap
+    level of this process, so ``fn`` runs once for all of them as it does when
+    the block and the model share a process. Batched results go back `Lifted`.
+    """
+    found: list = []
+    apply((args, kwargs), found.append, Lifted)
+    if not found:
+        return fn(*args, **kwargs)
+    members = found[0].tensor.shape[0]
+    level = functorch._vmap_increment_nesting(members, "different")
+    try:
+        args, kwargs = apply(
+            (args, kwargs), lambda lifted: functorch._add_batch_dim(lifted.tensor, 0, level), Lifted
+        )
+        result = fn(*args, **kwargs)
+        return apply(
+            result,
+            lambda tensor: Lifted(_physical(tensor)) if functorch.is_batchedtensor(tensor) else tensor,
+            torch.Tensor,
+        )
+    finally:
+        functorch._vmap_decrement_nesting()
+
+
+#: Names a block cannot use when it is fused in a process that holds no model
+#: (`plan` with ``copies``): each asks the model's process for something on
+#: behalf of one invoke.
+REFUSED_COPIES = frozenset({"cache", "barrier", "source", "skip", "backward"})
 
 _PLAIN = (int, float, str, bytes, bool, type(None))
 
@@ -445,10 +524,14 @@ class Attempt:
         UNFUSABLE.update(mediator.code for mediator in self.fused)
 
 
-def plan(mediators: list, batcher: Batcher, device: Any) -> Optional[Attempt]:
+def plan(mediators: list, batcher: Batcher, device: Any, copies: bool = False) -> Optional[Attempt]:
     """Replace runs of adjacent invokes carrying one block with fused workers.
 
     Returns ``None`` when nothing fuses, leaving ``mediators`` as they are.
+
+    ``copies`` says the model runs in another process, which hands a worker
+    copies of its rows and takes edits back over a channel
+    (`Interleaver.copies`).
     """
     # Row scoping other than the plain dim-0 stack (diffusion's guidance doubling)
     # is not a view of adjacent rows.
@@ -464,6 +547,7 @@ def plan(mediators: list, batcher: Batcher, device: Any) -> Optional[Attempt]:
             and not mediator.copy
             and mediator.code not in UNFUSABLE
             and not (names(mediator.code) & REFUSED_NAMES)
+            and not (copies and names(mediator.code) & REFUSED_COPIES)
             and _runs_once(mediator)
         )
         if eligible and current is not None and _join(current[0], mediator, current[1]):
@@ -486,7 +570,9 @@ def plan(mediators: list, batcher: Batcher, device: Any) -> Optional[Attempt]:
         if len(run) == 1:
             planned.append(run[0])
             continue
-        mediator = FusedMediator(run, differing, device, [c for c in _containers(run[:1]) if id(c) in tracked])
+        mediator = FusedMediator(
+            run, differing, device, [c for c in _containers(run[:1]) if id(c) in tracked], copies
+        )
         planned.append(mediator)
         fused.append(mediator)
     snapshots = [(c, list(c) if isinstance(c, list) else dict(c)) for c in containers]
@@ -510,6 +596,36 @@ class Private(Scope):
         self.written.discard(key)
 
 
+class Leveled(Mediator):
+    """A worker whose block runs under a vmap level that is otherwise off the stack.
+
+    The body of a fused block's ``with loss.backward():`` : the backward is the
+    model's, so the fused block's level is taken off for it and put back
+    whenever the body runs.
+
+    Attributes:
+        layer: The level's interpreter frame while the body is not running.
+    """
+
+    def __init__(self, code: Any, glbls: dict, lcls: dict, layer: Any) -> None:
+        super().__init__(code, glbls, lcls)
+        self.layer = layer
+
+    def switch(self, *args: Any) -> Any:
+        functorch.push_dynamic_layer_stack(self.layer)
+        try:
+            return super().switch(*args)
+        finally:
+            self.layer = functorch.pop_dynamic_layer_stack()
+
+    def throw(self, error: Any) -> Any:
+        functorch.push_dynamic_layer_stack(self.layer)
+        try:
+            return super().throw(error)
+        finally:
+            self.layer = functorch.pop_dynamic_layer_stack()
+
+
 class FusedMediator(Mediator):
     """A worker that runs its block once for a run of invokes, under vmap.
 
@@ -525,17 +641,27 @@ class FusedMediator(Mediator):
         written: Per tracked dict, the keys the block bound, with the values it bound.
     """
 
-    def __init__(self, run: list, differing: set, device: Any, tracked: list) -> None:
+    def __init__(self, run: list, differing: set, device: Any, tracked: list, copies: bool = False) -> None:
         first = run[0]
         super().__init__(first.code, first.glbls, {}, node=first.node)
         self.lcls = Private(dict(first.lcls), first.lcls.shared, first.glbls)
+        # What the block's names held before it ran: a name still holding the
+        # same object afterwards is not a result to split.
+        self._held = dict(first.lcls)
         self.members = len(run)
         self.batch_group = Rows(first.batch_group[0], len(run), first.batch_group[1])
         self.level = functorch._vmap_increment_nesting(self.members, "different")
         self.layer = functorch.pop_dynamic_layer_stack()
         self.lifted: dict[int, tuple] = {}
+        self.copies = copies
+        # Per-member numbers, kept so they can be lifted again on the device the
+        # model's values arrive on (`receive`).
+        self._numbers: dict[str, list] = {}
+        self._parked: Any = None
         for name in differing:
             values = [dict.__getitem__(member.lcls, name) for member in run]
+            if not isinstance(values[0], torch.Tensor):
+                self._numbers[name] = values
             dict.__setitem__(self.lcls, name, self._lift(values, device))
 
         self.tracked = tracked
@@ -546,6 +672,7 @@ class FusedMediator(Mediator):
         self._settled = False
         self._shrunk = False
         self._results: Optional[dict] = None
+        self._shares: dict = {}
         self._memo: dict[int, tuple] = {}
 
     def _lift(self, values: list, device: Any) -> torch.Tensor:
@@ -600,10 +727,55 @@ class FusedMediator(Mediator):
         self._enter()
         functorch.push_dynamic_layer_stack(self.layer)
         try:
-            return super().switch(*args)
+            if not self.copies:
+                return super().switch(*args)
+            if args:
+                args = (self.receive(args[0]), *args[1:])
+            self._parked = super().switch(*args)
+            return self.send(self._parked)
         finally:
             self.layer = functorch.pop_dynamic_layer_stack()
             self._exit()
+
+    # -- a model in another process --------------------------------------------
+
+    def receive(self, value: Any) -> Any:
+        """What the model's process sent, as the block is to see it.
+
+        The answer to a read is this worker's rows, all members', which become a
+        batched view of the tensors that arrived: an in-place edit by the block
+        lands in them, and the channel sends an edited value back. The answer to
+        anything else (a module call) holds `Lifted` tensors.
+        """
+        if not (isinstance(self._parked, Pending) and self._parked.event is Event.VALUE):
+            return apply(value, lambda lifted: functorch._add_batch_dim(lifted.tensor, 0, self.level), Lifted)
+        rows = self.batch_group
+        if self._numbers:
+            found: list = []
+            apply(value, found.append, torch.Tensor)
+            if found:
+                # The first value says which device the model's rows are on.
+                for name, values in self._numbers.items():
+                    dict.__setitem__(self.lcls, name, self._lift(values, found[0].device))
+                self._numbers = {}
+        return self.serve(value, rows.members * rows.size, 0)
+
+    def send(self, park: Any) -> Any:
+        """A park, with what it carries in a form that crosses to the model's process."""
+        if park is None:
+            return None
+        if isinstance(park, Pending):
+            if park.event in (Event.SWAP, Event.SKIP):
+                return park._replace(value=self.flat(park.value))
+            return park
+
+        def lift(tensor: torch.Tensor) -> Any:
+            return Lifted(_physical(tensor)) if functorch.is_batchedtensor(tensor) else tensor
+
+        # A request to the model's process (a module call): its fields are plain data.
+        for name, field in vars(park).items():
+            setattr(park, name, apply(field, lift, torch.Tensor))
+        return park
 
     def throw(self, error: Any) -> Any:
         # The unwind runs the block's `finally` clauses, which may touch batched values.
@@ -657,15 +829,25 @@ class FusedMediator(Mediator):
         """Every member's rows, unbatched: what a cache this block opened records."""
         return self.interleaver.batcher.narrow(value, self.batch_group.flat)
 
-    def serve(self, value: Any, total: int) -> Any:
-        """``value`` with each row-carrying tensor as a batched view of the members' rows."""
+    def serve(self, value: Any, total: int, start: Optional[int] = None) -> Any:
+        """``value`` with each row-carrying tensor as a batched view of the members' rows.
+
+        ``total`` is the leading dimension of a tensor that carries rows, and
+        ``start`` the first member's row in it (this worker's own, by default).
+        """
         rows, level = self.batch_group, self.level
-        start, members, size = rows.start, rows.members, rows.size
+        members, size = rows.members, rows.size
+        if start is None:
+            start = rows.start
 
         def wrap(tensor: torch.Tensor) -> torch.Tensor:
             if tensor.dim() == 0 or tensor.shape[0] != total:
                 return tensor
             view = tensor.narrow(0, start, members * size).unflatten(0, (members, size))
+            # Marked as `Batcher._narrow_tensor` marks an invoke's rows: a view
+            # the model does not compute on, whose gradient is read off the
+            # model's tensor (see intervention/backward.py).
+            view._nnsight_batch = True
             return functorch._add_batch_dim(view, 0, level)
 
         return apply(value, wrap, torch.Tensor)
@@ -810,7 +992,11 @@ class FusedMediator(Mediator):
                             container[member_key] = share
                     else:
                         container[key] = shares[-1]
-            self._results = {name: self.split(value)[-1] for name, value in self.lcls.writes().items()}
+            self._shares = {
+                name: [value] * self.members if self._held.get(name, _ABSENT) is value else self.split(value)
+                for name, value in self.lcls.writes().items()
+            }
+            self._results = {name: shares[-1] for name, shares in self._shares.items()}
         except BaseException:
             self.failed = True
             raise
@@ -820,3 +1006,8 @@ class FusedMediator(Mediator):
     def writes(self) -> dict:
         self.settle()
         return self._results
+
+    def member_writes(self) -> list:
+        """The names the block bound, with each member's own value: one dict per member."""
+        self.settle()
+        return [{name: shares[member] for name, shares in self._shares.items()} for member in range(self.members)]

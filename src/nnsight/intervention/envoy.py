@@ -528,7 +528,11 @@ class Envoy:
         # nested traces run as reached), and gates saves at its own — outermost —
         # boundary. That is exactly a session; no model state is needed here.
         if tracer_cls is None:
-            tracer_cls = Tracer
+            # `Session` is that plain Tracer unless `CONFIG.APP.FUSE` is set, when
+            # it runs the body's loops of traces together (intervention/loops.py).
+            from .loops import Session
+
+            tracer_cls = Session
         return tracer_cls(backend=backend)
 
     def _shallow_copy(self) -> Envoy:

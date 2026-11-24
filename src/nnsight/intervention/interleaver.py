@@ -656,6 +656,13 @@ class Interleaver:
             afterwards.
     """
 
+    #: Whether the model runs in another process, which hands each worker a copy
+    #: of its rows and takes edits back over a channel. A subclass that drives
+    #: workers that way (NDIF's sandbox runner) sets it; a fused worker then
+    #: batches what arrives instead of viewing the model's own tensors (see
+    #: intervention/fusion.py).
+    copies = False
+
     def __init__(self, fragments: Optional["Fragments"] = None) -> None:
         # The workers this run serves. Local tracing appends to it before the run
         # is entered, and `__enter__` indexes it; a driver that swaps the list

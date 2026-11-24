@@ -94,9 +94,12 @@ class InterleavingTracer(Tracer):
         self.attempt: Any = None
         # The switch as set where the trace was written. It is pickled with the
         # tracer, so a remote trace is fused on the server when its client asked.
+        # A trace opened in the body of a session that asked for fusion is
+        # built where that body runs, so it takes the session's word.
         from ..schema.config import CONFIG
+        from . import loops
 
-        self.fuse = CONFIG.APP.FUSE
+        self.fuse = CONFIG.APP.FUSE or loops.requests.depth > 0
 
     #: A tracer pickled by a client without the switch.
     fuse = False
@@ -306,13 +309,19 @@ class InterleavingTracer(Tracer):
         """
         from ..schema.config import CONFIG
 
-        # The interleaver of an NDIF sandbox runner is a subclass that serves
-        # values over a socket: a fused worker's view of the model's tensor
-        # means nothing there, so only the plain one fuses.
+        # A trace of a session loop whose iterations run together is handed to
+        # the loop, which runs it with the others or sends it back here.
+        from . import loops
+
+        if loops.park(self):
+            return
+        interleaver = self.envoy.interleaver
+        # Only the plain interleaver, or one that says its model is in another
+        # process: any other subclass serves values in a way of its own.
         if not (
             (self.fuse or CONFIG.APP.FUSE)
             and self.fuses
-            and type(self.envoy.interleaver) is Interleaver
+            and (type(interleaver) is Interleaver or interleaver.copies)
         ):
             return self.run(code, fuse=False)
         try:
@@ -388,7 +397,9 @@ class InterleavingTracer(Tracer):
             if fuse:
                 from . import fusion
 
-                self.attempt = fusion.plan(interleaver.mediators, self.batcher, self.envoy.device)
+                self.attempt = fusion.plan(
+                    interleaver.mediators, self.batcher, self.envoy.device, interleaver.copies
+                )
                 if self.attempt is not None:
                     interleaver.mediators = self.attempt.mediators
 
