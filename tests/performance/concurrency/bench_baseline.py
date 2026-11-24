@@ -33,6 +33,7 @@ def main() -> None:
     ap.add_argument("--no-sync", action="store_true", help="no per-step synchronize; end-to-end only")
     ap.add_argument("--out", default=None)
     ap.add_argument("--tag", default="greenlet")
+    ap.add_argument("--gpu-mem", type=float, default=0.85)
     ap.add_argument("--fuse", action="store_true", help="fuse same-step requests with identical blocks")
     args = ap.parse_args()
 
@@ -41,7 +42,7 @@ def main() -> None:
 
     prof.SYNC = not args.no_sync
     engine_kwargs = dict(
-        gpu_memory_utilization=0.85,
+        gpu_memory_utilization=args.gpu_mem,
         max_model_len=2048,
         max_num_seqs=256,
         max_num_batched_tokens=max(args.B) * args.prompt_tokens + 1024,

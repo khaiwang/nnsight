@@ -762,14 +762,16 @@ class VLLM(Remotable):
         return names
 
     def _check_edit_names(self, edits: list[str] | None) -> None:
-        """Refuse a name nothing is installed under, when this process holds the engine.
+        """Raise ``ValueError`` for an unknown edit name when this process holds the engine.
 
-        The worker makes the same check for every request (a served engine's
-        edits are installed over HTTP, which this process cannot see), but here
-        the mistake can be reported at the call rather than as the request's
-        deferred error.
+        When ``self.vllm_entrypoint`` is present, ``self._installed_edits`` tracks
+        every edit installed on the engine and unknown names fail before the
+        request is submitted. On an undispatched meta model (such as a
+        ``serve=url`` client, whose edits are installed on the server over HTTP),
+        ``self.vllm_entrypoint`` is ``None`` and ``Requests.add`` in the worker
+        validates ``extra_args["nnsight_edits"]`` when the request arrives.
         """
-        if edits is None or getattr(self, "_serving", False):
+        if edits is None or self.vllm_entrypoint is None:
             return
         installed = {edit.name for edit in self._installed_edits if edit.name is not None}
         unknown = [name for name in edits if name not in installed]
@@ -1042,12 +1044,9 @@ class VLLM(Remotable):
         kwargs = dict(kwargs)
         trace_edits = self._edit_names(kwargs.pop("edits", None))
         trace_adapter = kwargs.pop("lora_request", None)
-        # Not on an nnsight-serve server: its edits arrive over HTTP, unseen by
-        # this list, and the worker checks every request anyway.
-        if not getattr(self, "_serving", False):
-            self._check_edit_names(trace_edits)
-            for param in params:
-                self._check_edit_names(getattr(param, "nnsight_edits", None))
+        self._check_edit_names(trace_edits)
+        for param in params:
+            self._check_edit_names(getattr(param, "nnsight_edits", None))
 
         default = SamplingParams()
         for attr in kwargs:
@@ -1064,7 +1063,12 @@ class VLLM(Remotable):
         # the engine fuse the requests into one worker (see `.fusion`).
         payloads: dict = {}
         for index, (mediator, param) in enumerate(zip(attached, params)):
-            param.extra_args = {"nnsight_mediator": self._payload(mediator, payloads)}
+            # Measurement switch: NNSIGHT_VLLM_PAYLOAD_REUSE=0 serializes every invoke.
+            if os.environ.get("NNSIGHT_VLLM_PAYLOAD_REUSE", "1") == "1":
+                payload = self._payload(mediator, payloads)
+            else:
+                payload = dumps(mediator, tree=self)
+            param.extra_args = {"nnsight_mediator": payload}
             named = getattr(param, "nnsight_named", frozenset())
             if "lora_request" not in named:
                 lora_requests[index] = trace_adapter
@@ -1088,13 +1092,12 @@ class VLLM(Remotable):
 
         return attached
 
-    @staticmethod
-    def _payload(mediator: Any, payloads: dict) -> bytes:
+    def _payload(self, mediator: Any, payloads: dict) -> bytes:
         """``dumps(mediator)``, reused for a block and captured objects already serialized this trace."""
         from ...intervention.serialization import reduce_block
 
         if mediator.node is None:
-            return dumps(mediator)
+            return dumps(mediator, tree=self)
         source, used_globals, used_locals = reduce_block(mediator.node, mediator.glbls, mediator.lcls)
         key = (
             source,
@@ -1103,7 +1106,7 @@ class VLLM(Remotable):
         )
         known = payloads.get(key)
         if known is None:
-            known = payloads[key] = (dumps(mediator), mediator.presaved)
+            known = payloads[key] = (dumps(mediator, tree=self), mediator.presaved)
         else:
             # `__getstate__` records this on the mediator it serialized.
             mediator.presaved = known[1]
@@ -1131,15 +1134,14 @@ class VLLM(Remotable):
     def _remoteable_from_model_key(cls, model_key: str, **kwargs: Any) -> "VLLM":
         return cls(model_key, **kwargs)
 
-    def _remoteable_persistent_objects(self) -> dict:
-        objects = super()._remoteable_persistent_objects()
-        objects["Tokenizer"] = self.tokenizer
+    def _persistent_attachments(self) -> dict[str, Any]:
+        objects = super()._persistent_attachments()
+        if self.tokenizer is not None:
+            objects["Tokenizer"] = self.tokenizer
         return objects
 
     def __getstate__(self) -> dict:
         state = super().__getstate__()
         # The engine is a live process handle; the far side has its own.
         state["vllm_entrypoint"] = None
-        if self.tokenizer is not None:
-            self.tokenizer._persistent_id = "Tokenizer"
         return state
