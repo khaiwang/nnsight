@@ -94,12 +94,9 @@ class InterleavingTracer(Tracer):
         self.attempt: Any = None
         # The switch as set where the trace was written. It is pickled with the
         # tracer, so a remote trace is fused on the server when its client asked.
-        # A trace opened in the body of a session that asked for fusion is
-        # built where that body runs, so it takes the session's word.
         from ..schema.config import CONFIG
-        from . import loops
 
-        self.fuse = CONFIG.APP.FUSE or loops.requests.depth > 0
+        self.fuse = CONFIG.APP.FUSE
 
     #: A tracer pickled by a client without the switch.
     fuse = False
@@ -309,12 +306,6 @@ class InterleavingTracer(Tracer):
         """
         from ..schema.config import CONFIG
 
-        # A trace of a session loop whose iterations run together is handed to
-        # the loop, which runs it with the others or sends it back here.
-        from . import loops
-
-        if loops.park(self):
-            return
         interleaver = self.envoy.interleaver
         # Only the plain interleaver, or one that says its model is in another
         # process: any other subclass serves values in a way of its own.

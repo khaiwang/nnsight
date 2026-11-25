@@ -54,12 +54,6 @@ class AppConfig(BaseModel):
     #: ``NNSIGHT_FUSE=1``.
     FUSE: bool = False
 
-    #: With `FUSE`, the most iterations of a session loop whose traces run in
-    #: one forward (see [`nnsight.intervention.loops`][nnsight.intervention.loops]).
-    #: Bounds the batch a loop over many prompts builds. Also set by
-    #: ``NNSIGHT_FUSE_BATCH``.
-    FUSE_BATCH: int = 32
-
 
 def _read_yaml(path: Any) -> dict:
     # Works for both importlib.resources Traversables and pathlib Paths.
@@ -148,10 +142,6 @@ class Config(BaseModel):
         fuse = os.environ.get("NNSIGHT_FUSE")
         if fuse is not None:
             self.APP.FUSE = fuse.strip().lower() not in ("0", "false", "no", "off", "")
-
-        fuse_batch = os.environ.get("NNSIGHT_FUSE_BATCH")
-        if fuse_batch is not None:
-            self.APP.FUSE_BATCH = int(fuse_batch)
 
         # Default-on guard; set NNSIGHT_DISABLE_CPP_BACKTRACE to a falsy value to
         # keep torch's C++ backtrace capture (and the greenlet segfault risk).

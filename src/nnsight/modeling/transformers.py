@@ -946,19 +946,6 @@ class TransformersModel(HuggingFaceModel):
         """Number of batch rows an invoke's input contributes (see `processing.batch_size`)."""
         return processing.batch_size(inputs, kwargs)
 
-    def _padding(self, args: tuple, kwargs: dict) -> "tuple[int, str] | None":
-        """The token count of one prepared text input, and the side the tokenizer pads on."""
-        ids = kwargs.get("input_ids")
-        # Without a pad token `processing.pad` refuses rows of different lengths.
-        if (
-            not isinstance(ids, torch.Tensor)
-            or ids.dim() != 2
-            or self.tokenizer is None
-            or self.tokenizer.pad_token is None
-        ):
-            return None
-        return ids.shape[1], self.tokenizer.padding_side
-
     def _batch(self, invokes: list, fn: Any) -> tuple:
         """Combine invokes into one input for ``fn``.
 

@@ -65,8 +65,6 @@ the model's process (`Lifted`, `call`). Blocks naming anything in
 
 ``with loss.backward():`` in a fused block runs one backward of the members'
 summed losses and serves each member its gradient (intervention/backward.py).
-The traces of a session loop are run as the invokes of one trace by
-intervention/loops.py.
 
 Values can differ from the per-invoke run in the last bits: a module the block
 calls (``lm_head``) is called on all the invokes' rows at once, and a batched
@@ -88,7 +86,6 @@ from ..tracing.tracer import _saves
 from ..tracing.util import Scope
 from ..util import apply
 from .batching import Batcher
-from .padding import PaddedBatcher, Span
 from .cache import CacheView
 from .interleaver import EarlyStopException, Event, Mediator, Pending
 
@@ -307,7 +304,7 @@ def _reads_what_is_written(mediators: list, fused: list) -> bool:
     return False
 
 
-class Rows(Span):
+class Rows(list):
     """A fused worker's ``batch_group``: its members' rows in the combined batch.
 
     Members are adjacent invokes, so their rows are one contiguous range. As a
@@ -321,10 +318,8 @@ class Rows(Span):
         size: Rows per member (an invoke may hold a list of prompts).
     """
 
-    def __init__(self, start: int, members: int, size: int, tokens: int = 0, side: str = "left") -> None:
-        # Members of one run have inputs of one length (`_join`), so under a
-        # `PaddedBatcher` they are one `Span`.
-        super().__init__(start, members * size, tokens, side)
+    def __init__(self, start: int, members: int, size: int) -> None:
+        super().__init__([start, members * size])
         self.start = start
         self.members = members
         self.size = size
@@ -332,7 +327,7 @@ class Rows(Span):
     @property
     def flat(self) -> list:
         """The whole range as an ordinary ``[start, size]`` group."""
-        return self
+        return list(self)
 
 
 def _physical(tensor: torch.Tensor) -> torch.Tensor:
@@ -418,8 +413,6 @@ def _join(run: list, mediator: Mediator, differing: set) -> bool:
     first, last = run[0], run[-1]
     if (
         mediator.code is not first.code
-        or type(mediator.batch_group) is not type(first.batch_group)
-        or (isinstance(first.batch_group, Span) and mediator.batch_group.tokens != first.batch_group.tokens)
         or mediator.glbls is not first.glbls
         or mediator.lcls.shared is not first.lcls.shared
         or mediator.batch_group[1] != first.batch_group[1]
@@ -540,7 +533,7 @@ def plan(mediators: list, batcher: Batcher, device: Any, copies: bool = False) -
     """
     # Row scoping other than the plain dim-0 stack (diffusion's guidance doubling)
     # is not a view of adjacent rows.
-    if not batcher.batching or type(batcher) not in (Batcher, PaddedBatcher):
+    if not batcher.batching or type(batcher)._narrow_tensor is not Batcher._narrow_tensor:
         return None
 
     runs: list[tuple[list, set]] = []
@@ -654,8 +647,7 @@ class FusedMediator(Mediator):
         # same object afterwards is not a result to split.
         self._held = dict(first.lcls)
         self.members = len(run)
-        own = first.batch_group
-        self.batch_group = Rows(own[0], len(run), own[1], *((own.tokens, own.side) if isinstance(own, Span) else ()))
+        self.batch_group = Rows(first.batch_group[0], len(run), first.batch_group[1])
         self.level = functorch._vmap_increment_nesting(self.members, "different")
         self.layer = functorch.pop_dynamic_layer_stack()
         self.lifted: dict[int, tuple] = {}
@@ -843,20 +835,13 @@ class FusedMediator(Mediator):
         """
         rows, level = self.batch_group, self.level
         members, size = rows.members, rows.size
-        own = start is None
-        if own:
+        if start is None:
             start = rows.start
 
         def wrap(tensor: torch.Tensor) -> torch.Tensor:
             if tensor.dim() == 0 or tensor.shape[0] != total:
                 return tensor
-            if own:
-                # The run's batcher cuts the members' rows, and their tokens
-                # when the batch was padded.
-                view = self.interleaver.batcher._narrow_tensor(tensor, rows)
-            else:
-                view = tensor.narrow(0, start, members * size)
-            view = view.unflatten(0, (members, size))
+            view = tensor.narrow(0, start, members * size).unflatten(0, (members, size))
             # Marked as `Batcher._narrow_tensor` marks an invoke's rows: a view
             # the model does not compute on, whose gradient is read off the
             # model's tensor (see intervention/backward.py).

@@ -528,11 +528,7 @@ class Envoy:
         # nested traces run as reached), and gates saves at its own — outermost —
         # boundary. That is exactly a session; no model state is needed here.
         if tracer_cls is None:
-            # `Session` is that plain Tracer unless `CONFIG.APP.FUSE` is set, when
-            # it runs the body's loops of traces together (intervention/loops.py).
-            from .loops import Session
-
-            tracer_cls = Session
+            tracer_cls = Tracer
         return tracer_cls(backend=backend)
 
     def _shallow_copy(self) -> Envoy:
@@ -699,15 +695,6 @@ class Envoy:
         report the true row count of a prompt / list / tensor.
         """
         return 1 if (inputs or kwargs) else 0
-
-    def _padding(self, args: tuple, kwargs: dict) -> "tuple[int, str] | None":
-        """How `_batch` pads one invoke's prepared input beside longer ones.
-
-        ``(tokens, side)``: the input's length along the dimension `_batch`
-        pads, and the side it pads on. ``None`` (the base default) for a model
-        whose `_batch` does not pad.
-        """
-        return None
 
     def _batch(self, invokes: list[tuple], fn: Any) -> tuple:
         """Combine invokes' inputs into one ``(args, kwargs)`` for ``fn``.
