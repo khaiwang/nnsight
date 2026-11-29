@@ -92,3 +92,22 @@ def test_a_module_exports_its_own_output(exporting):
         kept = block.output[0].clone().save()
     model.export_flush()
     assert torch.equal(read(where), kept.cpu())
+
+
+def test_an_edit_after_an_export_at_one_site_lands_and_stays_out_of_the_file(exporting):
+    """An export alone at a site reads the live buffer; a read that follows it is a copy written back."""
+    model = exporting
+    block, later = model.transformer.h[3], model.transformer.h[4]
+    prompt = "The Eiffel Tower is in the city of"
+    with model.trace(prompt, temperature=0.0, max_tokens=1):
+        computed = block.output[0].clone().save()
+        downstream = later.output[0].clone().save()
+    with model.trace(prompt, temperature=0.0, max_tokens=1):
+        where = nnsight.save(block.export(lambda out: out[0]))
+        kept = block.output[0].save()
+        block.output[0][:] = 0
+        edited = later.output[0].save()
+    model.export_flush()
+    assert torch.equal(read(where), computed.cpu())
+    assert not kept.any()
+    assert not torch.equal(edited, downstream)

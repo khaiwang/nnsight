@@ -40,6 +40,9 @@ class Worker:
 
     req: str
     ordinal: int
+    #: Names the request in an export handle: drawn at random by the client for
+    #: a trace, so a handle cannot be made up from a request id.
+    token: str
     #: The step of the run the worker's block is at (see `PPInterleaver._step`).
     step: int = 0
     #: Whether this stage holds something of the worker's that only it can report: a cache observed here.
@@ -48,8 +51,6 @@ class Worker:
     announced: bool = False
     #: How many ``export()`` calls the block has made: the same on every stage, so it names an export.
     exports: int = 0
-    #: The location this stage is about to be served for an export, which stays here (see `export`).
-    exporting: Optional[str] = None
 
 
 class PPInterleaver(VLLMInterleaver):
@@ -131,12 +132,10 @@ class PPInterleaver(VLLMInterleaver):
                 "read its .output, or export the modules inside it"
             )
         worker = self.workers[Mediator.current("export")]
-        key = [stage, worker.req, worker.ordinal, worker.exports]
+        key = [stage, worker.token, worker.ordinal, worker.exports]
         worker.exports += 1
         if stage == self.local_rank:
-            worker.exporting = provider
-            value = envoy.output
-            export_value(value if select is None else select(value), key=key)
+            export_value(self._read_for_export(envoy, select), key=key)
         return {"key": key}
 
     def _sends(self, provider: str) -> bool:
@@ -175,20 +174,18 @@ class PPInterleaver(VLLMInterleaver):
         mediator: Mediator,
         provider: str,
         value: Any,
-    ) -> None:
+    ) -> Any:
         """Put what this stage is about to serve its worker in the step's outbox.
 
         Copied now, before the worker gets it: the block may change the value
         in place before it parks again (vLLM's fused norm writes into its
         inputs), and the peers must get what the worker was handed.
         """
-        worker = self.workers.get(mediator)
-        if worker is not None and worker.exporting == provider:
-            # Read for an export: the other stages' copies did not ask for it.
-            worker.exporting = None
-            return
-        if self._sends(provider) and self.link.peers:
+        value = super().serving(mediator, provider, value)
+        # A read for an export stays here: the other stages' copies did not ask for it.
+        if self.exporting.get(mediator) != provider and self._sends(provider) and self.link.peers:
             self.outbox.append((VALUE, self.local_rank, *self._key(mediator), provider, _clone(value)))
+        return value
 
     def failed(self, mediator: Mediator, message: str) -> None:
         """This worker will serve nothing more: tell the peers' copies waiting on it."""
@@ -377,13 +374,13 @@ class PPInterleaver(VLLMInterleaver):
             self._take(mediator, owner)
             self.chase(mediator)
 
-    def enrol(self, mediator: Mediator, req: str, ordinal: int) -> None:
+    def enrol(self, mediator: Mediator, req: str, ordinal: int, token: str) -> None:
         """A new request's worker: which request it rides and which of its workers it is.
 
         The same on every stage, since every stage builds the same workers in
         the same order, so the stages can name a worker to each other.
         """
-        self.workers[mediator] = Worker(req, ordinal)
+        self.workers[mediator] = Worker(req, ordinal, token)
 
     def finished(self, req: str) -> None:
         """Forget a request: its rounds here, what was filed for it, and what was kept for it."""

@@ -165,12 +165,13 @@ def test_a_value_read_for_an_export_stays_on_its_stage():
     held_here = SimpleNamespace(get_owning_rank=lambda provider: 0, is_shared=lambda provider: False)
     stage = PPInterleaver(held_here, _stage_link(2), 0, torch.device("cpu"))
     worker, site = object(), "model.decoder_blocks.1.output"
-    stage.enrol(worker, "req-a", 0)
+    stage.enrol(worker, "req-a", 0, "token-a")
 
-    stage.workers[worker].exporting = site
+    stage.exporting[worker] = site
     stage.serving(worker, site, torch.ones(2))
     assert stage.flush_forward() == []
 
+    del stage.exporting[worker]
     stage.serving(worker, site, torch.ones(2))
     assert [provider for *_, provider, _ in stage.flush_forward()] == [site]
 

@@ -283,7 +283,9 @@ value = layer.output         # the owner serves it; the other stages receive the
 - Every other stage returns the handle at once and asks for nothing.
 - The handle needs no communication: every stage runs the same block for the
   same request, so each names the export the same way, `{"key": [owning
-  stage, request, worker, export count]}`. The owner writes that key into its
+  stage, token, worker, export count]}`. The token is 32 random hex digits the
+  client draws per request and sends with it, so a handle cannot be made up
+  from a request id. The owner writes that key into its
   index beside the record, and `store.read(handle)` finds the record by key
   once `export_flush()` has returned.
 - `select=` picks what is written out of the output (`layer.export(lambda

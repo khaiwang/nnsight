@@ -24,6 +24,7 @@ import contextlib
 import keyword
 import os
 import re
+import secrets
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -1167,7 +1168,8 @@ class VLLM(Remotable):
         for index, (mediator, param) in enumerate(zip(attached, params)):
             # Pass `tree=self` so envoys captured by each invoke's mediator serialize
             # as `Envoy:<path>` persistent IDs resolved on the worker's model tree.
-            param.extra_args = {"nnsight_mediator": dumps(mediator, tree=self)}
+            # The token names this request in the handles its exports return.
+            param.extra_args = {"nnsight_mediator": dumps(mediator, tree=self), "nnsight_token": secrets.token_hex(16)}
             named = getattr(param, "nnsight_named", frozenset())
             if "lora_request" not in named:
                 lora_requests[index] = trace_adapter
