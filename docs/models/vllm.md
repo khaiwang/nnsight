@@ -812,12 +812,14 @@ vLLM's fused kernels (`fused_add_rms_norm`, MLA's in-place rotation of the `q_pr
 overwrite activation buffers a few ops after they are filled, so a view of the engine's memory kept
 past the point it was read would come back holding a later layer's data. The engine therefore
 serves copies, on the eager engine and at a tap alike. Each step, a location some block or
-`tracer.cache()` reads is copied once, every reader is served its rows of the copy, and in-place
-edits to the copy are copied back into the engine's buffer. So `.save()`, `tracer.cache()` and
+`tracer.cache()` reads is copied once, every reader is served its rows of the copy, and a tensor of
+the copy a block wrote in place is copied back into the engine's buffer. So `.save()`, `tracer.cache()` and
 appends under `tracer.iter` keep what was computed, and an in-place edit
 (`layers[10].output[0][:] += v`) lands.
 
-It costs one copy and one copy-back per read location per step, however many reads. A kept value
+It costs one copy per read location per step, however many reads, and a copy back only for a
+tensor that was written. A location only `module.export()` reads is not copied here: the export
+store makes the one copy. A kept value
 pins that step's whole copy, every request's rows, until its request's saves are collected; reduce
 or slice-and-clone what you keep (`(out[0] + out[1]).mean(0).save()`) when that memory matters. A
 value sharded under tensor parallelism is not copied: it is gathered into a tensor of its own.

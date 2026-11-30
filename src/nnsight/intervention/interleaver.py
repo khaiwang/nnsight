@@ -571,7 +571,7 @@ class Mediator:
                 # What the worker is about to get, seen before it gets it: the
                 # block may change it in place before it parks again.
                 if self.interleaver is not None:
-                    self.interleaver.serving(self, provider, served)
+                    served = self.interleaver.serving(self, provider, served)
                 self.pending = self.switch(served)
                 # The worker has what it asked for and has parked again; a
                 # runtime whose ranks each run this block hears about both.
@@ -1046,7 +1046,7 @@ class Interleaver:
         mediator: Mediator,
         provider: str,
         value: Any,
-    ) -> None:
+    ) -> Any:
         """A worker's read at ``provider`` is about to be served ``value``.
 
         Called by [`Mediator.handle`][nnsight.intervention.interleaver.Mediator.handle]
@@ -1054,8 +1054,10 @@ class Interleaver:
         whole across a sharded model). This is the moment ``value`` is what the worker
         asked for: once resumed, the block may modify it in place before it
         parks again, so a runtime that carries the value to other ranks copies
-        it here. Nothing here in the base.
+        it here. Returns what the worker is handed: ``value`` in the base; a runtime
+        that serves a copy returns the copy.
         """
+        return value
 
     def served(
         self,

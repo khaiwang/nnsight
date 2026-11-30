@@ -152,7 +152,7 @@ class Stage:
         from nnsight.intervention.interleaver import Mediator
 
         mediator = Mediator(compile(block, f"<pp-harness-{req_id}>", "exec"), {"Mediator": Mediator, "torch": torch}, {})
-        self.interleaver.enrol(mediator, req_id, ordinal)
+        self.interleaver.enrol(mediator, req_id, ordinal, req_id)
         if start:
             mediator.start(self.interleaver)
             self.interleaver.started(mediator)

@@ -163,7 +163,7 @@ class Requests:
     def __init__(
         self,
         release: Optional[Callable[[str], None]] = None,
-        enrol: Optional[Callable[[Any, str, int], None]] = None,
+        enrol: Optional[Callable[[Any, str, int, str], None]] = None,
     ) -> None:
         self.release = release
         #: Told each worker of a new request, with its request id and its place among the request's workers.
@@ -270,8 +270,11 @@ class Requests:
             # copies in the same order, so the stages can name a worker to each
             # other.
             if self.enrol is not None:
+                # A trace's client drew a token for it; a registered block
+                # rides a request that has none and is named by the request.
+                token = extra_args["nnsight_token"] if "nnsight_mediator" in extra_args else data.req_id
                 for ordinal, mediator in enumerate(request.workers()):
-                    self.enrol(mediator, data.req_id, ordinal)
+                    self.enrol(mediator, data.req_id, ordinal, token)
 
     def refuse_chunked(self, batch: "InputBatch") -> None:
         """Give a request whose prompt this step only partly prefills its error, not a worker.

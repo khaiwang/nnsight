@@ -107,6 +107,10 @@ class VLLMInterleaver(Interleaver):
         self._after = frozenset(f"{path}.output" for path in paths)
         #: Frames of modules marked as running by a replayed step.
         self._running: list = []
+        #: Worker -> the location it is reading for an export (see `export`).
+        self.exporting: dict = {}
+        #: While a visit is served the live buffer: its location and the function that copies a read of it.
+        self._uncopied: Any = None
 
     def instrument(self, envoy: Any) -> None:
         """Route the module through this interleaver, and open its forward if a tap reaches inside.
@@ -144,8 +148,29 @@ class VLLMInterleaver(Interleaver):
         """
         from .store import export_value
 
-        value = envoy.output
-        return export_value(value if select is None else select(value))
+        return export_value(self._read_for_export(envoy, select))
+
+    def _read_for_export(self, envoy: Any, select: Callable[[Any], Any] | None) -> Any:
+        """The module's output (what ``select`` picks of it), read without the copy a kept read gets.
+
+        Sound because the caller hands it to the store at once, and the store
+        copies it before the model runs on.
+        """
+        from ...intervention.interleaver import Mediator
+
+        mediator = Mediator.current("export")
+        self.exporting[mediator] = f"{envoy.path}.output"
+        try:
+            value = envoy.output
+        finally:
+            del self.exporting[mediator]
+        return value if select is None else select(value)
+
+    def serving(self, mediator: Any, provider: str, value: Any) -> Any:
+        """A plain read on a visit served the live buffer gets a copy of its own rows."""
+        if self._uncopied is not None and self._uncopied[0] == provider and self.exporting.get(mediator) != provider:
+            return apply(value, self._uncopied[1], torch.Tensor)
+        return value
 
     def started(self, mediator: Any) -> None:
         """A worker the runner just started has parked for the first time.
@@ -232,21 +257,45 @@ class VLLMInterleaver(Interleaver):
             # and would be served on that step and not the next. Skipped either
             # way, so what a tapped engine serves does not depend on prompt length.
             return value
-        # A visit that a worker or cache reads is served from one copy, so a kept
-        # read holds what was computed rather than what vLLM's in-place kernels
-        # later write over the live buffer. One copy per visit, not per read, and
-        # in-place edits to it are copied back. A fragment is left alone: vLLM's
-        # collectives are out-of-place, so the gathered tensor the workers read
-        # is already private.
-        if (provider in self.observers or (provider in self.parked and self._ready(provider))) and not (
+        # vLLM's in-place kernels later write over the live buffer, so a read is
+        # served from a copy and a kept read holds what was computed. One copy per
+        # visit, not per read. A tensor of the copy a block wrote in place is
+        # copied back; one nothing wrote is not. A visit only exports read is
+        # served the live buffer, which the store copies before the model moves
+        # on; a plain read arriving on such a visit is copied by itself (see
+        # `serving`). A fragment is left alone: vLLM's collectives are
+        # out-of-place, so the gathered tensor the workers read is already private.
+        readers = self._ready(provider) if provider in self.parked else []
+        if (provider in self.observers or readers) and not (
             self.fragments is not None and self.fragments.fragmented(provider)
         ):
-            private = apply(value, lambda t: t.clone(), torch.Tensor)
-            edited = super().handle(provider, private)
-            if edited is not private:
-                return edited  # a swap, built from the copy and so carrying its edits
-            _copy_into(value, private)
-            return value
+            copies: list = []
+            made: dict = {}
+
+            def copy(live: torch.Tensor) -> torch.Tensor:
+                # Two reads of the same rows get one copy, so an edit through
+                # one shows in the other as it does in the model.
+                rows = (live.data_ptr(), live.shape)
+                if rows not in made:
+                    # vLLM runs in inference mode, whose tensors do not count
+                    # their writes. A copy made outside it does, through views too.
+                    with torch.inference_mode(False):
+                        made[rows] = live.clone()
+                    copies.append((live, made[rows], made[rows]._version))
+                return made[rows]
+
+            kept = provider in self.observers or any(self.exporting.get(mediator) != provider for mediator in readers)
+            served = apply(value, copy, torch.Tensor) if kept else value
+            self._uncopied = None if kept else (provider, copy)
+            try:
+                edited = super().handle(provider, served)
+            finally:
+                self._uncopied = None
+            for live, clone, version in copies:
+                if clone._version != version:
+                    live.copy_(clone)
+            # A swap is returned as built: from the copy, and so carrying its edits.
+            return value if edited is served else edited
         return super().handle(provider, value)
 
     def replay(self, location: str, live: Any, handle: Any = None) -> None:
