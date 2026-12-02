@@ -164,6 +164,10 @@ class Requests:
             `retire`), for what the runner keeps per request outside this table:
             a pipeline stage's round counts and link state. ``None`` when there
             is nothing else to let go of.
+        serve: Called with the group workers about to be closed, so a pipeline
+            stage hands them the other stages' values that have already
+            arrived for their step before they are unwound. ``None`` without
+            pipeline parallelism.
     """
 
     def __init__(
@@ -171,8 +175,10 @@ class Requests:
         release: Optional[Callable[[str], None]] = None,
         enrol: Optional[Callable[[Any, str, int], None]] = None,
         device: Any = "cpu",
+        serve: Optional[Callable[[list], None]] = None,
     ) -> None:
         self.release = release
+        self.serve = serve
         #: Told each worker of a new request, with its request id and its place among the request's workers.
         self.enrol = enrol
         self.requests: dict[str, Request] = {}
@@ -403,7 +409,7 @@ class Requests:
             mediator = GroupMediator(
                 self.templates[registration_id], registration_id, requests, batch,
                 rows=span_of([(row, 1) for _, row, _, _ in members], self.device),
-                name=f"batch-{self.serial}-{len(self.groups)}",
+                name=f"batch-{requests[0].id}-{self.serial}-{len(self.groups)}",
             )
             self.groups.append(mediator)
             if self.enrol is not None:
@@ -523,6 +529,8 @@ class Requests:
         its request ends. Its error, if it raised, becomes the error of every
         request it ran for; no other request sees it.
         """
+        if self.serve is not None and groups:
+            self.serve(groups)
         for group in groups:
             self.groups.remove(group)
             self.finish_dangling(group, quiet=True)
@@ -705,6 +713,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             release=interleaver.finished if self.nnsight_pp else None,
             enrol=interleaver.enrol if self.nnsight_pp else None,
             device=self.device,
+            serve=interleaver.serve if self.nnsight_pp else None,
         )
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}

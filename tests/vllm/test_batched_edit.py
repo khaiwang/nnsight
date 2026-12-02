@@ -78,6 +78,7 @@ class Engine:
         self.requests = Requests(
             release=interleaver.finished if pp else None,
             enrol=interleaver.enrol if pp else None,
+            serve=interleaver.serve if pp else None,
         )
         self.tracer = object.__new__(VLLMTracer)
 
@@ -291,6 +292,53 @@ model.decoder_blocks[2].output[:] = 0
 
 
 @torch.no_grad()
+def test_a_write_after_a_module_call_reaches_gathered_rows(monkeypatch):
+    """A's requests are not adjacent, so its rows are a gathered copy; the block
+    calls the head on them and only then writes, after it parked on the call."""
+    edit = """
+h = model.decoder_blocks[1].output
+p = model.output_projection(h)
+h[:] = h + p.sum(-1, keepdim=True)
+"""
+    spans = [("a1", 3), ("u", 2), ("a3", 2)]
+    torch.manual_seed(5)
+    x = torch.randn(7, D)
+
+    def mixed(batched):
+        engine = Engine(monkeypatch)
+        engine.install("A", edit, batched)
+        engine.arrive("a1", edits=["A"])
+        engine.arrive("u")
+        engine.arrive("a3", edits=["A"])
+        out = engine.step(spans, x)
+        if batched:
+            (group,) = engine.requests.groups
+            assert hasattr(group.batch_group, "index")  # gathered, not one range
+        return out
+
+    ref_out, out = mixed(False), mixed(True)
+    assert torch.equal(ref_out, out)
+    clean = Engine(monkeypatch).step(spans, x)
+    assert not torch.equal(out[0:3], clean[0:3]) and not torch.equal(out[5:7], clean[5:7])
+    assert torch.equal(out[3:5], clean[3:5])
+
+
+def test_the_worker_forwards_batched_to_its_runner():
+    from nnsight.modeling.vllm.workers.GPUWorker import NNsightGPUWorker
+
+    calls = []
+    worker = NNsightGPUWorker.__new__(NNsightGPUWorker)
+    worker.model_runner = SimpleNamespace(nnsight_register=lambda *args, **kwargs: calls.append((args, kwargs)))
+    # As `Registration` calls it over collective_rpc: positional, batched last.
+    worker.nnsight_register("registration-1", b"payload", "steer", True)
+    worker.nnsight_register("registration-2", b"payload")
+    assert calls == [
+        (("registration-1", b"payload"), {"name": "steer", "batched": True}),
+        (("registration-2", b"payload"), {"name": None, "batched": False}),
+    ]
+
+
+@torch.no_grad()
 def test_a_request_with_a_trace_too_runs_the_edit_in_a_worker_of_its_own(monkeypatch):
     engine = Engine(monkeypatch)
     engine.install("A", "h = model.decoder_blocks[1].output\nh[:] = h + 1\n", True)
@@ -418,6 +466,47 @@ batch.save("h1", h1)
     assert exports == 1
     (group,) = last.requests.groups
     assert [r.id for r in group.members] == ["p", "q", "r"]
+
+
+@torch.no_grad()
+def test_a_group_closed_by_one_finished_request_still_takes_the_later_stage_values(monkeypatch):
+    """Stage 0's group reads layer 3, which stage 1 holds, so it waits for
+    stage 1's values to come back. When one of its requests finishes before
+    the next step, the group is closed then; it takes the values that came
+    back first, and the other request's state holds them."""
+    edit = """
+batch = tracer.batch
+h3 = model.decoder_blocks[3].output[batch.ends]
+for i, rid in enumerate(batch.req_ids):
+    batch.state[rid] = h3[i]
+"""
+    spans = [("p", 2), ("q", 3)]
+    first, last = _stage(monkeypatch, 0), _stage(monkeypatch, 1)
+    for engine in (first, last):
+        engine.install("edit", edit, True)
+        for rid, _ in spans:
+            engine.arrive(rid, edits=["edit"])
+    middle = first.step(spans, torch.randn(5, D))
+    last.interleaver.receive(first.interleaver.flush_forward(), forward=True)
+    out = last.step(spans, middle)
+    (group,) = first.requests.groups
+    first.interleaver.receive(last.interleaver.flush_backward([group.name]), forward=False)
+    first.finish("p")
+    assert first.requests.groups == []
+    assert torch.equal(first.requests.state["edit"]["q"], out[4])
+    assert torch.equal(first.requests.state["edit"]["q"], last.requests.state["edit"]["q"])
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("pp", [False, True])
+def test_export_of_more_than_one_tensor_is_refused_on_one_engine_and_on_the_owning_stage(monkeypatch, pp):
+    monkeypatch.setattr(store, "put", lambda packed, shapes, **tags: [{"key": tags.get("key")}])
+    engine = _stage(monkeypatch, 1) if pp else Engine(monkeypatch)
+    engine.install("A", "tracer.batch.export(model.decoder_blocks[2], select=lambda out: (out, out))\n", True)
+    engine.arrive("p", edits=["A"])
+    engine.step([("p", 2)], torch.randn(2, D))
+    (taken,) = engine.finish("p")["p"].harvested.values()
+    assert "batch.export takes one tensor" in str(taken["error"])
 
 
 def test_the_prefix_cache_salt_names_batched_edits_and_leaves_others_alone():

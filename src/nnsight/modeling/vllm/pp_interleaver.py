@@ -111,6 +111,12 @@ class PPInterleaver(VLLMInterleaver):
             return module.fetch_parameter(name)
         return super().parameter(envoy, name)
 
+    def call_inputs(self, args: tuple, kwargs: dict) -> Any:
+        """A module another stage holds, passed to a call, runs as its meta copy on the owner's state (see `held_inputs`)."""
+        from .pp_envoys import held_inputs
+
+        return held_inputs(args, kwargs)
+
     def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> dict:
         """``Envoy.export``: the stage that holds the module writes its output; no stage sends it.
 

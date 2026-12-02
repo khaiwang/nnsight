@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional
 
 import torch
 
-from ...intervention.interleaver import Mediator
+from ...intervention.interleaver import Event, Mediator, Pending
 
 
 class Gathered(tuple):
@@ -133,9 +133,15 @@ class BatchContext:
             starts, lengths = list(range(self.size)), [1] * self.size
         else:
             raise ValueError(f"rows= is 'tokens' or 'requests', got {rows!r}")
-        handle = Mediator.current("batch.export").interleaver.export(envoy, select)
-        if isinstance(handle, list):
-            raise TypeError("batch.export takes one tensor; pass select= to pick it out of the module's output")
+        def one_tensor(value: Any) -> torch.Tensor:
+            # Checked where the value is: under pipeline parallelism only the
+            # owning stage has it, and the handle is a key on every stage.
+            value = value if select is None else select(value)
+            if not isinstance(value, torch.Tensor):
+                raise TypeError("batch.export takes one tensor; pass select= to pick it out of the module's output")
+            return value
+
+        handle = Mediator.current("batch.export").interleaver.export(envoy, one_tensor)
         if handle is None:  # a tensor-parallel rank that does not write
             return dict.fromkeys(self.req_ids)
         if "file" not in handle:  # a pipeline stage's handle names the write by key
@@ -181,10 +187,17 @@ class GroupMediator(Mediator):
         return super().handle(provider, value)
 
     def _resume(self, enter: Callable, *args: Any) -> Any:
+        result = None
         try:
-            return super()._resume(enter, *args)
+            result = super()._resume(enter, *args)
+            return result
         finally:
             group = self.batch_group
             if isinstance(group, Gathered) and group.pending is not None:
-                (source, served), group.pending = group.pending, None
+                source, served = group.pending
+                # Parked on a module call, the block is still inside the same
+                # visit and may write the copy again once the call returns, so
+                # the copy stays pending and is written back again then.
+                if not (isinstance(result, Pending) and result.event is Event.CALL):
+                    group.pending = None
                 scatter(source, served, group, self.interleaver.batcher._token_dim)

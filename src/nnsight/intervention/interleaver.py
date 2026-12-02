@@ -38,6 +38,7 @@ location the model already ran past raises [`OutOfOrderError`][nnsight.intervent
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import warnings
 import weakref
@@ -1029,6 +1030,16 @@ class Interleaver:
         if not isinstance(value, torch.Tensor):
             raise AttributeError(f"{envoy.path!r} has no parameter or buffer named {name!r}")
         return value
+
+    def call_inputs(self, args: tuple, kwargs: dict) -> contextlib.AbstractContextManager:
+        """The inputs a module call from a block runs on, as a context for the call.
+
+        The inputs as given here. A runtime whose ranks each hold part of the
+        model overrides this so a module another rank holds, passed as an
+        input (the head handed to a logits processor), stands in with its
+        weights for the call.
+        """
+        return contextlib.nullcontext((args, kwargs))
 
     def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> Any:
         """``Envoy.export``: write the module's output where the model runs.
