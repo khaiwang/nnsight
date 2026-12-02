@@ -31,7 +31,8 @@ from typing import Optional
 
 import torch
 
-from ...intervention.batching import Batcher
+from ...intervention.batching import Batcher, SwapParts
+from .batched import Gathered
 
 
 class VLLMBatcher(Batcher):
@@ -84,8 +85,17 @@ class VLLMBatcher(Batcher):
         dim = self._token_dim(tensor)
         if dim is None:
             return tensor
+        if isinstance(group, Gathered):
+            return tensor.index_select(dim, group.index)
         start, size = group
         return tensor.narrow(dim, start, size)
+
+    def narrow(self, value, group):
+        """Narrow, noting what a `Gathered` group was handed: a copy, written back once its block parks again."""
+        served = super().narrow(value, group)
+        if isinstance(group, Gathered):
+            group.pending = (value.base if isinstance(value, SwapParts) else value, served)
+        return served
 
     def _assemble_tensor(self, full: torch.Tensor, parts: list) -> torch.Tensor:
         """Write every worker's replacement into ``full`` with one concatenation.
@@ -97,6 +107,11 @@ class VLLMBatcher(Batcher):
         dim = self._token_dim(full)
         if dim is None:
             return full
+        # A gathered group's tokens are scattered; written first, out of place.
+        for group, edited in parts:
+            if isinstance(group, Gathered):
+                full = full.index_copy(dim, group.index, edited)
+        parts = [part for part in parts if not isinstance(part[0], Gathered)]
         # Concatenated because a replacement is often a view of ``full``, and
         # writing a tensor into a slice of itself aliases.
         pieces, covered = [], 0
