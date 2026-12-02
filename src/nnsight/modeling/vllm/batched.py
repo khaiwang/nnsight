@@ -97,9 +97,13 @@ class BatchContext:
     def _shelf(self, request: Any) -> dict:
         return request.shelf[self.registration]["saves"]
 
-    def save(self, name: str, tensor: torch.Tensor, dim: int = 0) -> None:
-        """Send request ``i`` row ``i`` of ``tensor`` along ``dim`` as ``output.saves[name]``."""
-        for request, row in zip(self._members, self._rows(tensor, dim)):
+    def save(self, name: str, tensor: Any, dim: int = 0) -> None:
+        """Send request ``i`` row ``i`` of ``tensor`` along ``dim`` as ``output.saves[name]``.
+
+        ``tensor`` may instead be a dict of request id -> value (what `export` returns).
+        """
+        rows = [tensor[rid] for rid in self.req_ids] if isinstance(tensor, dict) else self._rows(tensor, dim)
+        for request, row in zip(self._members, rows):
             self._shelf(request)[name] = row
 
     def append(self, name: str, tensor: torch.Tensor, dim: int = 0) -> None:

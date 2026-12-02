@@ -351,14 +351,14 @@ def test_export_is_one_write_with_a_handle_per_request(monkeypatch, tmp_path):
 
     monkeypatch.setattr(store, "put", put)
     engine = Engine(monkeypatch)
-    engine.install("A", "handles = tracer.batch.export(model.decoder_blocks[2])\ntracer.batch.state.update(handles)\n", True)
+    engine.install("A", "tracer.batch.save('acts', tracer.batch.export(model.decoder_blocks[2]))\n", True)
     for rid in ("p", "q", "r"):
         engine.arrive(rid, edits=["A"])
     engine.step([("p", 3), ("q", 1), ("r", 2)], torch.randn(6, D))
     assert len(writes) == 1
-    handles = engine.requests.state["A"]
+    done = engine.finish("p", "q", "r")
     for rid, (start, length) in zip("pqr", [(0, 3), (3, 1), (4, 2)]):
-        assert torch.equal(store.read(handles[rid]), writes[0][start : start + length])
+        assert torch.equal(store.read(registered(done[rid])["acts"]), writes[0][start : start + length])
 
 
 def _stage(monkeypatch, rank):
