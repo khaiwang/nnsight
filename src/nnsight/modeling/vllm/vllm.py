@@ -290,6 +290,29 @@ class VLLM(Remotable):
         with mock.patch.object(torch.Tensor, "tolist", tolist):
             yield
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _meta_weights(quantized: bool):
+        """Skip the loader's weight post-processing for a quantized checkpoint's meta tree.
+
+        After loading, vLLM converts each quantized layer's weights to its kernel's
+        format, and that reads values: FP8 requantization asks whether the checkpoint
+        fused its shards with ``Tensor.item()``, which raises on meta. The step
+        rewrites parameters and never adds or removes a module, so the tree is
+        complete without it; the engine's worker loads and processes the real
+        weights. An unquantized tree keeps the step as before.
+        """
+        if not quantized:
+            yield
+            return
+        from unittest import mock
+
+        from vllm.model_executor.model_loader import base_loader
+
+        with mock.patch.object(base_loader, "process_weights_after_loading",
+                               lambda *args, **kwargs: None):
+            yield
+
     def _load_meta(self, repo_id: str, **kwargs: Any) -> "Module":
         from vllm.config import set_current_vllm_config
         from vllm.engine.arg_utils import EngineArgs
@@ -316,7 +339,9 @@ class VLLM(Remotable):
                 # DummyModelLoader still fills its dummy weights; the tree is only
                 # needed for its structure, so skip the fill entirely.
                 loader.load_weights = lambda *args, **kwargs: None
-                with self._meta_values():
+                with self._meta_values(), self._meta_weights(
+                    vllm_config.model_config.quantization is not None
+                ):
                     model = loader.load_model(vllm_config, vllm_config.model_config)
 
         # Rotary embeddings are cached globally by config, so a meta-built entry
