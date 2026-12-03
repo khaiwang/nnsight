@@ -294,7 +294,10 @@ def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
     is this request's own either way.
     """
     from ...intervention.interleaver import Mediator
+    from .vectorized import Value, exported
 
+    if isinstance(tensor, Value):  # a vectorized edit's value: one write for its requests
+        return exported(tensor, export, tags)
     running = Mediator.running()
     if (
         running is not None
@@ -308,6 +311,10 @@ def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
 
 def write(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
     """`export` without the coalescer: ``tensor`` is written on its own, now."""
+    from .vectorized import Value, exported
+
+    if isinstance(tensor, Value):
+        return exported(tensor, write, tags)
     return put(tensor, [list(tensor.shape)], **tags)[0]
 
 
@@ -320,10 +327,10 @@ def export_value(value: Any, export: Callable[..., Optional[dict]] = export, **t
     """
     from .vectorized import Value
 
-    # A vectorized edit's value stands for one request's tensor (see ``vectorized``).
-    if isinstance(value, (torch.Tensor, Value)):
+    tensor = (torch.Tensor, Value)  # a vectorized edit's value stands for one request's tensor
+    if isinstance(value, tensor):
         return export(value, **tags)
-    if not isinstance(value, (tuple, list)) or not all(isinstance(item, torch.Tensor) for item in value):
+    if not isinstance(value, (tuple, list)) or not all(isinstance(item, tensor) for item in value):
         raise TypeError(
             f"export takes a tensor or a sequence of tensors, got {type(value).__name__}; "
             "pass select= to pick the tensors out of the module's output"

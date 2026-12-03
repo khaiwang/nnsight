@@ -64,6 +64,17 @@ class VLLMTracer(InterleavingTracer):
 
         return EverySteps() if isinstance(Mediator.running(), VectorMediator) else super().iter
 
+    def cache(self, *args: Any, **kwargs: Any) -> Any:
+        """As [`InterleavingTracer.cache`][nnsight.intervention.tracer.InterleavingTracer.cache]; a vectorized edit has none, since a cache holds the tensors of all its requests as one."""
+        from .vectorized import NotVectorizable, VectorMediator
+
+        if isinstance(Mediator.running(), VectorMediator):
+            raise NotVectorizable(
+                "tracer.cache() keeps whole module values, which a vectorized edit holds for all its requests as one; "
+                "save the values it needs (`.save()`), or run this edit without vectorized=True, once per request."
+            )
+        return super().cache(*args, **kwargs)
+
     def prepare(self, code: CodeType) -> tuple:
         """Build the trace's workers and combined call input, without running the model.
 

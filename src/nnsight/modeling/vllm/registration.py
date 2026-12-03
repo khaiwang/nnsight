@@ -263,6 +263,29 @@ class Registration:
         """`install`, awaited."""
         await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
 
+    def check(self) -> None:
+        """Run a vectorized edit once on the engine before any request of the user's does.
+
+        Three prompts of different lengths, two tokens each: a prefill and a
+        decode step with requests of unequal length in one worker. A block in
+        the fixed form is straight-line code, so this run makes every call any
+        later run will; a block outside the form is refused here, the edit is
+        taken off the engine again, and the refusal is raised where the edit
+        was written.
+        """
+        from ...intervention.errors import raise_deferred
+
+        asked = {} if self.name is None else {"edits": [self.name]}
+        try:
+            # A plain generate hands an edit's error back on the output, unraised.
+            # The engine puts the field on an output only when the request's
+            # blocks left something (a save or an error), as `VLLM._finish` reads it.
+            for output in self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked):
+                raise_deferred(getattr(output, "nnsight_error", None))
+        except Exception:
+            self.clear()
+            raise
+
     def uninstall(self) -> None:
         """Take the block off the engine. The other half of the seam."""
         rpc(self.model, "nnsight_clear_registered", self.id)
@@ -473,6 +496,8 @@ class RegisteringTracer(VLLMTracer):
             self.registration.install(self._payload)
             self._payload = None
             self._model._installed_edits.append(self.registration)
+            if self._vectorized:
+                self.registration.check()
         return handled
 
     async def __aexit__(self, *exception: Any) -> bool:

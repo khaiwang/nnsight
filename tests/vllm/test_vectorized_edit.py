@@ -158,6 +158,7 @@ REFUSED = {
     "read_above_the_loop": (H + "for step in tracer.all():\n    late = model.decoder_blocks[3].output\n    late[:] += h[-1]\n", "above the step loop"),
     "step_range": ("for step in tracer.iter[:2]:\n    h = model.decoder_blocks[1].output\n", "A range of steps"),
     "write_to_a_view_of_a_selection": (loop("x = h[-1][:3]\nx += 1"), "view of a selection"),
+    "cache": ("c = tracer.cache()\n" + loop("h[:] += 1"), "tracer.cache() keeps whole module values"),
     "replace_with_a_per_request_value": (loop("model.decoder_blocks[1].output = h[-1]"), "one entry per request"),
 }
 
@@ -185,6 +186,18 @@ def test_a_block_outside_the_form_is_refused_and_says_why(monkeypatch, name):
     ((_, errors, _),) = run(monkeypatch, source, modes=(True,), expect_error=True, **constants())
     for rid, messages in errors.items():
         assert messages and message in messages[0] and "without vectorized=True" in messages[0], (rid, messages)
+
+
+def test_a_module_value_that_is_not_one_row_per_token_is_refused():
+    """A value with a batch dimension in front, or a scalar: handed over whole, a block could compute across requests."""
+    lengths = [3, 5, 2]
+    batch = SimpleNamespace(size=3, spans=[(0, 3), (3, 5), (8, 2)], token_to_req=torch.repeat_interleave(torch.arange(3), torch.tensor(lengths)))
+    worker = SimpleNamespace(batch=batch, batch_group=[0, 10], rows=[0, 3])
+    lift = vectorized_module.VectorMediator._lift
+    assert isinstance(lift(worker, (torch.randn(10, D), None))[0], Tokens)
+    for value in (torch.randn(1, 10, D), torch.tensor(2.0), (torch.randn(10, D), torch.randn(3, D))):
+        with pytest.raises(vectorized_module.NotVectorizable, match="does not have one row per token"):
+            lift(worker, value)
 
 
 @torch.no_grad()
@@ -279,3 +292,33 @@ def test_every_call_the_flat_rows_take_is_the_call_on_each_requests_own_rows():
                 wrong.append((name, args, kw, lengths, "differs from the call on a request's own rows"))
     assert not wrong, wrong[:10]
     assert accepted > 1500  # the check ran on a real share of the calls
+
+
+@torch.no_grad()
+def test_requests_running_several_edits_share_each_edits_one_worker(monkeypatch):
+    """Two edits over overlapping sets of requests, and a request with a trace of its own:
+    each edit has one worker per step, and the second edit reads what the first wrote."""
+    first = loop("h[:] += direction\nh[-1] += 1.0")
+    second = "seen = nnsight.save(list())\n" + loop("seen.append(h[-1].clone())\nmodel.decoder_blocks[1].output = h * 2")
+    trace = "t = nnsight.save(model.decoder_blocks[1].output.clone())\n"
+    edits = {"a": ["first", "second"], "b": ["first"], "c": ["second"]}
+    torch.manual_seed(1)
+    inputs = [torch.randn(sum(n for _, n in spans), D) for spans in TOGETHER]
+    results = []
+    for is_vectorized in (False, True):
+        engine = Engine(monkeypatch)
+        for name, source in (("first", first), ("second", second)):
+            block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
+            engine.requests.register(name, block, {}, vectorized=is_vectorized)
+        for rid in "abc":
+            engine.arrive(rid, edits=edits[rid], trace=trace if rid == "b" else None)
+        outputs, groups = [], []
+        for spans, x in zip(TOGETHER, inputs):
+            outputs.append(engine.step(spans, x.clone()))
+            groups.append(len(engine.requests.groups))
+        finished = engine.finish("a", "b", "c")
+        results.append((outputs, {rid: registered(request) for rid, request in finished.items()}, groups))
+    (ref_out, ref_saves, _), (out, saves, groups) = results
+    assert_close(ref_out, out)
+    assert_close(ref_saves, saves)
+    assert max(groups) == 2  # one worker for each edit

@@ -136,6 +136,15 @@ class PPInterleaver(VLLMInterleaver):
                 f"{envoy.path!r} is not held by one stage alone, so no one stage can export it; "
                 "read its .output, or export the modules inside it"
             )
+        from .vectorized import NotVectorizable, VectorMediator
+
+        if isinstance(Mediator.current("export"), VectorMediator):
+            # The record below names one write by key; a vectorized edit needs
+            # each request's rows of it, which no stage but the owner knows.
+            raise NotVectorizable(
+                "Envoy.export in a vectorized edit is not supported under pipeline parallelism. "
+                "Run this edit without vectorized=True, once per request."
+            )
         worker = self.workers[Mediator.current("export")]
         key = [stage, worker.req, worker.ordinal, worker.exports]
         worker.exports += 1

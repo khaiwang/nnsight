@@ -41,8 +41,15 @@ What the form leaves out, because it has no one answer for the group:
 
 A block of these calls is straight-line code, so one run visits every call
 any run will, and each value in it is computed from its own request's values
-alone. `check` uses the first: it runs a block once on made-up values, per
-request and vectorized, and compares.
+alone. ``Registration.check`` uses the first: when the edit is installed it
+runs the block on the engine for three short prompts of different lengths, and
+a block outside the form is refused there, before any request of the user's.
+
+A value leaves the block at three places, each of which turns it back into
+tensors or per-request parts: what the block parks on (`VectorMediator._lower`),
+the export store (`exported`), and the saves a step delivers (`split`). A
+module value that is not one row per token is refused where it is read
+(`VectorMediator._lift`), and ``tracer.cache`` is refused.
 """
 
 from __future__ import annotations
@@ -134,6 +141,17 @@ def _map(value: Any, fn: Callable[["Value"], Any]) -> Any:
     if isinstance(value, dict):
         return {key: _map(item, fn) for key, item in value.items()}
     return value
+
+
+def _tensors(value: Any) -> list:
+    """Every tensor in a nest of lists, tuples and dicts."""
+    if isinstance(value, torch.Tensor):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [tensor for item in value for tensor in _tensors(item)]
+    if isinstance(value, dict):
+        return [tensor for item in value.values() for tensor in _tensors(item)]
+    return []
 
 
 def _values(value: Any) -> list:
@@ -692,7 +710,10 @@ class VectorMediator(GroupMediator):
             args, self._returning = (self._returning(args[0]),), None
         elif args and self.pending is not None and self.pending.event is Event.VALUE:
             self.reads += 1
-            args = (self._lift(args[0]),)
+            try:
+                args = (self._lift(args[0]),)
+            except NotVectorizable as error:
+                return self.throw(error)
         return self._lower(super().switch(*args))
 
     def throw(self, error: BaseException) -> Any:
@@ -700,10 +721,19 @@ class VectorMediator(GroupMediator):
         return self._lower(super().throw(error))
 
     def _lift(self, value: Any) -> Any:
-        """A value the model served this worker, as the block holds it."""
-        if self.batch_group is self.rows:  # the step's sampled rows: one per request
-            return _wrap(value, self.batch, self.batch.size, Requests)
-        return _wrap(value, self.batch, len(self.batch.token_to_req), Tokens)
+        """A value the model served this worker, as the block holds it.
+
+        Every tensor in it has a row for each of the group's tokens (or, of
+        the step's sampled rows, one for each request). One that does not
+        (a tensor with a batch dimension in front, a module's scalar) has no
+        per-request form the block could hold, and handing it over whole would
+        let the block compute across requests.
+        """
+        kind, rows = (Requests, self.batch.size) if self.batch_group is self.rows else (Tokens, len(self.batch.token_to_req))
+        for tensor in _tensors(value):
+            if tensor.dim() == 0 or tensor.shape[0] != rows:
+                raise _refused(f"Reading a module value of shape {tuple(tensor.shape)}, which does not have one row per token")
+        return _wrap(value, self.batch, rows, kind)
 
     def _lower(self, pending: Any) -> Any:
         """What the block parked on, with the values in it as the model takes them."""
@@ -727,17 +757,9 @@ class VectorMediator(GroupMediator):
 
         Token-wise modules only: each output row is computed from the matching
         input row, so every request's rows go in one call. A `Requests` of
-        several rows per request is flattened to rows for it. An export (the
-        store's stand-in for a module) is one write of the group's rows.
+        several rows per request is flattened to rows for it.
         """
-        from . import store
-
         found, batch = _values((call.args, call.kwargs)), self.batch
-        if call.envoy is store.EXPORTS:
-            (value,) = call.args
-            starts, lengths, rows = _export_rows(value, batch)
-            self._returning = lambda records: Handles(records, starts, lengths, batch)
-            return Call(call.envoy, (rows,), call.kwargs)
         coalescer = self.interleaver.coalescer
         if coalescer is None or not coalescer.shares(call) or coalescer.spans(call):
             raise _refused(f"A call of {call.envoy.path}, which is not declared token-wise")
@@ -757,11 +779,18 @@ class VectorMediator(GroupMediator):
         return Call(call.envoy, *_map((call.args, call.kwargs), lambda value: value.physical.flatten(0, 1)))
 
 
-def _export_rows(value: Any, batch: Any) -> tuple:
-    """Each request's first row and row count in the one tensor an export of ``value`` writes, and that tensor."""
+def exported(value: Value, write: Callable[..., Optional[dict]], tags: dict) -> Handles:
+    """The store's ``export``/``write`` of a vectorized edit's value: one write of every request's rows, a record for each.
+
+    The one place a value leaves a block for the store, whichever way the
+    store writes (with the engine's coalescer or on its own).
+    """
+    batch = value.batch
     if isinstance(value, Tokens):
-        return [start for start, _ in batch.spans], [length for _, length in batch.spans], value.physical
-    if isinstance(value, Requests) and value.ndim:
+        starts, lengths, rows = [start for start, _ in batch.spans], [length for _, length in batch.spans], value.physical
+    elif isinstance(value, Requests) and value.ndim:
         each = value.shape[0]
-        return [member * each for member in range(batch.size)], [each] * batch.size, value.physical.flatten(0, 1)
-    raise _refused("Exporting a value with no rows (export a tensor of at least one dimension per request)")
+        starts, lengths, rows = [member * each for member in range(batch.size)], [each] * batch.size, value.physical.flatten(0, 1)
+    else:
+        raise _refused("Exporting a value with no rows (export a tensor of at least one dimension per request)")
+    return Handles(write(rows, **tags), starts, lengths, batch)

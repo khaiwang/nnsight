@@ -431,13 +431,16 @@ class Requests:
                 self.enrol(mediator, mediator.name, 0)
             take(mediator, None, span_of([(first, tokens) for _, _, first, tokens in members], self.device))
 
-        # A request that runs a batched edit and nothing else joins the step's
-        # one worker for that edit. One that also runs something else (a trace,
-        # another edit) gets a worker of its own for it, over its own span and
-        # ahead of its other workers, which read what it left as they would a
-        # registered copy's.
-        pooled: dict[str, list] = {}
-        counts: dict[str, list] = {}
+        # A vectorized edit's one worker takes every request that runs it,
+        # whatever else the request runs and whatever step of its own
+        # generation it is at. A batched edit's takes the requests that run it
+        # and nothing else; a request that also runs something else (a trace,
+        # another edit) gets a worker of its own for it. Group workers go ahead
+        # of the requests' own workers, in the order the edits were installed,
+        # so each worker reads what the ones before it left.
+        pooled: dict[Any, list] = {}
+        counts: dict[Any, list] = {}
+        own: list = []
         for row, (request_id, tokens) in enumerate(spans):
             request = self.requests.get(request_id)
             if request is not None:
@@ -445,8 +448,6 @@ class Requests:
                 for registration_id in request.groups:
                     step = None
                     if registration_id in self.vectorized:
-                        # A vectorized edit's one worker takes its requests
-                        # whatever step of their own generation each is at.
                         # A block that does not loop over the steps runs a
                         # request's first step only, as it does on one request.
                         steps = self.state[registration_id]
@@ -454,16 +455,18 @@ class Requests:
                         steps[request.id] = step + 1
                         if step > 0 and not self.vectorized[registration_id]:
                             continue
-                    if alone:
-                        pooled.setdefault(registration_id, []).append((request, row, start, tokens))
-                        counts.setdefault(registration_id, []).append(step)
-                    else:
-                        group(registration_id, [(request, row, start, tokens)], None if step is None else [step])
-                for mediator in request.workers():
-                    take(mediator, row, [start, tokens])
+                    key = registration_id if alone or step is not None else (registration_id, request.id)
+                    pooled.setdefault(key, []).append((request, row, start, tokens))
+                    counts.setdefault(key, []).append(step)
+                own.append((request, row, start, tokens))
             start += tokens
-        for registration_id, members in pooled.items():
-            group(registration_id, members, counts[registration_id] if registration_id in self.vectorized else None)
+        for registration_id in self.templates:
+            for key, members in pooled.items():
+                if key == registration_id or (isinstance(key, tuple) and key[0] == registration_id):
+                    group(registration_id, members, counts[key] if registration_id in self.vectorized else None)
+        for request, row, first, tokens in own:
+            for mediator in request.workers():
+                take(mediator, row, [first, tokens])
         if self.groups:
             self.serial += 1
 
