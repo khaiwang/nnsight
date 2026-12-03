@@ -42,7 +42,7 @@ from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unw
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batched import BatchContext, GroupMediator, span_of
-from ..lifted import ABSENT, LiftedMediator, split
+from ..vectorized import VectorMediator, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -192,10 +192,10 @@ class Requests:
         # many steps have formed groups, which names a group the same on every
         # pipeline stage; where the group's index tensors go.
         self.state: dict[str, dict] = {}
-        # Lifted edits (see `..lifted`), which are batched edits too:
+        # Vectorized edits (see `..vectorized`), which are batched edits too:
         # registration id -> whether the block loops over the steps, learned
         # from its first run. Their `state` counts each request's steps.
-        self.lifted: dict[str, bool] = {}
+        self.vectorized: dict[str, bool] = {}
         self.groups: list = []
         self.serial = 0
         self.device = device
@@ -214,20 +214,20 @@ class Requests:
         persistent_objects: dict,
         name: str | None = None,
         batched: bool = False,
-        lifted: bool = False,
+        vectorized: bool = False,
     ) -> None:
         """Take a block the engine should run for every request from now on.
 
         ``batched`` runs it once per step over its requests (see ``..batched``)
-        rather than once per request. ``lifted`` does too, for a block written
-        for one request (see ``..lifted``).
+        rather than once per request. ``vectorized`` does too, for a block written
+        for one request (see ``..vectorized``).
         """
         self.templates[registration_id] = loads(payload, persistent_objects=persistent_objects)
         self.names[registration_id] = name
-        if batched or lifted:
+        if batched or vectorized:
             self.state[registration_id] = {}
-        if lifted:
-            self.lifted[registration_id] = False
+        if vectorized:
+            self.vectorized[registration_id] = False
 
     def unregister(self, registration_id: str) -> None:
         """Stop running a block and forget anything it has not handed back."""
@@ -235,7 +235,7 @@ class Requests:
         self.names.pop(registration_id, None)
         self.close([group for group in self.groups if group.registration == registration_id])
         self.state.pop(registration_id, None)
-        self.lifted.pop(registration_id, None)
+        self.vectorized.pop(registration_id, None)
         for request in self.requests.values():
             if registration_id in request.groups:
                 request.groups.remove(registration_id)
@@ -409,10 +409,10 @@ class Requests:
                         raise
                     mediator.exception = exception
 
-        def group(registration_id: str, members: list, step: int | None = None) -> None:
+        def group(registration_id: str, members: list, steps: list | None = None) -> None:
             """Start one batched edit's worker for this step over ``members`` (request, row, start, tokens).
 
-            ``step`` is the step of their own generation the members of a lifted edit are at.
+            ``steps`` is the step of its own generation each member of a vectorized edit is at.
             """
             spans, offset = [], 0
             for _, _, _, tokens in members:
@@ -420,7 +420,7 @@ class Requests:
                 offset += tokens
             requests = [request for request, _, _, _ in members]
             batch = BatchContext(requests, spans, self.state[registration_id], self.device)
-            kind = GroupMediator if step is None else functools.partial(LiftedMediator, step=step)
+            kind = GroupMediator if steps is None else functools.partial(VectorMediator, steps=steps)
             mediator = kind(
                 self.templates[registration_id], registration_id, requests, batch,
                 rows=span_of([(row, 1) for _, row, _, _ in members], self.device),
@@ -437,32 +437,33 @@ class Requests:
         # ahead of its other workers, which read what it left as they would a
         # registered copy's.
         pooled: dict[str, list] = {}
+        counts: dict[str, list] = {}
         for row, (request_id, tokens) in enumerate(spans):
             request = self.requests.get(request_id)
             if request is not None:
                 alone = len(request.groups) == 1 and not request.copies and request.mediator is None
                 for registration_id in request.groups:
                     step = None
-                    if registration_id in self.lifted:
-                        # A lifted edit groups the requests at the same step
-                        # of their own generation. A request its block failed
-                        # for (a negative count) runs it no more, and a block
-                        # that does not loop over the steps runs a request's
-                        # first step only, as it does on one request.
+                    if registration_id in self.vectorized:
+                        # A vectorized edit's one worker takes its requests
+                        # whatever step of their own generation each is at.
+                        # A block that does not loop over the steps runs a
+                        # request's first step only, as it does on one request.
                         steps = self.state[registration_id]
                         step = steps.get(request.id, 0)
-                        if step < 0 or (step > 0 and not self.lifted[registration_id]):
-                            continue
                         steps[request.id] = step + 1
+                        if step > 0 and not self.vectorized[registration_id]:
+                            continue
                     if alone:
-                        pooled.setdefault((registration_id, step), []).append((request, row, start, tokens))
+                        pooled.setdefault(registration_id, []).append((request, row, start, tokens))
+                        counts.setdefault(registration_id, []).append(step)
                     else:
-                        group(registration_id, [(request, row, start, tokens)], step)
+                        group(registration_id, [(request, row, start, tokens)], None if step is None else [step])
                 for mediator in request.workers():
                     take(mediator, row, [start, tokens])
             start += tokens
-        for (registration_id, step), members in pooled.items():
-            group(registration_id, members, step)
+        for registration_id, members in pooled.items():
+            group(registration_id, members, counts[registration_id] if registration_id in self.vectorized else None)
         if self.groups:
             self.serial += 1
 
@@ -562,8 +563,8 @@ class Requests:
             self.groups.remove(group)
             self.finish_dangling(group, quiet=True)
             error = _error(group)
-            if isinstance(group, LiftedMediator):
-                self.lifted[group.registration] = self.lifted.get(group.registration, False) or group.looped
+            if isinstance(group, VectorMediator):
+                self.vectorized[group.registration] = self.vectorized.get(group.registration, False) or group.looped
                 if error is None:
                     self.deliver(group)
             elif error is None and _saved(group):
@@ -579,23 +580,15 @@ class Requests:
                 self.release(group.name)
 
     def deliver(self, group: Any) -> None:
-        """Send each request of a lifted edit's step its part of what the block saved.
+        """Send each request of a vectorized edit's step its part of what the block saved.
 
         A saved list grows by the step's items; any other saved value replaces
         the one the step before left, as a variable bound in a loop does.
         """
-        dead = group.batch.dead
-        # A request the block failed for alone gets that error and runs it no more.
-        for member, error in dead.items():
-            request = group.members[member]
-            self.state[group.registration][request.id] = -1
-            shelf = request.shelf.get(group.registration)
-            if shelf is not None and shelf["error"] is None:
-                shelf["error"] = capture_exception(error)
         for name, value in _saved(group).items():
-            for member, (request, part) in enumerate(zip(group.members, split(value, group.batch))):
+            for request, part in zip(group.members, split(value, group.batch)):
                 shelf = request.shelf.get(group.registration)
-                if shelf is None or part is ABSENT or member in dead:
+                if shelf is None:
                     continue
                 if isinstance(value, list):
                     shelf["saves"].setdefault(name, []).extend(part)
@@ -1268,7 +1261,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
     # ------------------------------------------------------------------
 
     def nnsight_register(
-        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False, lifted: bool = False
+        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False, vectorized: bool = False
     ) -> None:
         """Keep a block and run it for every request from now on.
 
@@ -1279,7 +1272,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         ``batched`` runs it once per step over its requests (see ``..batched``).
         """
         self.nnsight_requests.register(
-            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched, lifted=lifted
+            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched, vectorized=vectorized
         )
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:

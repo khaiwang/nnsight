@@ -333,8 +333,8 @@ def test_the_worker_forwards_batched_to_its_runner():
     worker.nnsight_register("registration-1", b"payload", "steer", True)
     worker.nnsight_register("registration-2", b"payload")
     assert calls == [
-        (("registration-1", b"payload"), {"name": "steer", "batched": True, "lifted": False}),
-        (("registration-2", b"payload"), {"name": None, "batched": False, "lifted": False}),
+        (("registration-1", b"payload"), {"name": "steer", "batched": True, "vectorized": False}),
+        (("registration-2", b"payload"), {"name": None, "batched": False, "vectorized": False}),
     ]
 
 

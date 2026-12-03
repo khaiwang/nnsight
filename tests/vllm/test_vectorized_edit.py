@@ -1,0 +1,281 @@
+"""``model.edit(vectorized=True)``: a block in the fixed form gives every request what it gets alone.
+
+Each test installs the same source twice on the engine of
+``test_batched_edit``: once as an ordinary edit (a worker per request) and once
+vectorized (one worker per step). Prompts have different lengths, one request
+finishes early, and one schedule admits a request mid-way.
+"""
+
+import itertools
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+import nnsight
+from nnsight.intervention.interleaver import Mediator
+
+from test_batched_edit import DECODE, PREFILL, D, Engine, registered  # noqa: E402
+
+from nnsight.modeling.vllm import vectorized as vectorized_module
+from nnsight.modeling.vllm.vectorized import Requests, Tokens, split
+
+TOGETHER = [PREFILL, *DECODE]
+# "d" arrives when "a" and "b" are decoding, so one step holds a prefill and decodes.
+STAGGERED = [[("a", 3), ("b", 5)], [("a", 1), ("b", 1), ("d", 4)], [("a", 1), ("b", 1), ("d", 1)], [("b", 1), ("d", 1)]]
+
+
+def run(monkeypatch, source, schedule=TOGETHER, modes=(False, True), inputs=None, without=(), expect_error=False, **lcls):
+    """Run ``schedule`` with ``source`` installed per request, then vectorized; return ``(outputs, saves)`` for each mode.
+
+    Requests in ``without`` do not run the edit. With ``expect_error`` a request's error message stands in for its saves.
+    """
+    torch.manual_seed(1)
+    inputs = inputs or [torch.randn(sum(n for _, n in spans), D) for spans in schedule]
+    results = []
+    for is_vectorized in modes:
+        engine = Engine(monkeypatch)
+        block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **lcls})
+        engine.requests.register("edit", block, {}, vectorized=is_vectorized)
+        engine.groups_per_step = []
+        seen, outputs = [], []
+        for spans, x in zip(schedule, inputs):
+            for req_id, _ in spans:
+                if req_id not in seen:
+                    seen.append(req_id)
+                    engine.arrive(req_id, edits=[] if req_id in without else ["edit"])
+            outputs.append(engine.step(spans, x.clone()))
+            engine.groups_per_step.append(len(engine.requests.groups))
+        finished = {}
+        for req_id in seen:
+            finished.update(engine.finish(req_id))
+        saves = {}
+        for rid, request in finished.items():
+            if expect_error:
+                saves[rid] = [taken["error"]["message"] for taken in request.harvested.values() if taken["error"] is not None]
+            else:
+                saves[rid] = registered(request)
+        results.append((outputs, saves, engine.groups_per_step))
+    return results
+
+
+def rows_of(schedule, outputs, rid):
+    """Request ``rid``'s rows of each step's model output."""
+    rows = []
+    for spans, out in zip(schedule, outputs):
+        start = 0
+        for req_id, n in spans:
+            if req_id == rid:
+                rows.append(out[start : start + n])
+            start += n
+    return rows
+
+
+def assert_close(left, right):
+    if isinstance(left, torch.Tensor):
+        assert left.shape == right.shape and left.dtype == right.dtype, (left.shape, right.shape, left.dtype, right.dtype)
+        assert torch.allclose(left.float(), right.float(), atol=1e-5), (left, right)
+    elif isinstance(left, (list, tuple)):
+        assert len(left) == len(right), (len(left), len(right))
+        for a, b in zip(left, right):
+            assert_close(a, b)
+    elif isinstance(left, dict):
+        assert left.keys() == right.keys(), (left.keys(), right.keys())
+        for key in left:
+            assert_close(left[key], right[key])
+    else:
+        assert left == right
+
+
+H = "h = model.decoder_blocks[1].output\n"
+
+
+def loop(body):
+    return "for step in tracer.all():\n" + "".join("    " + line + "\n" for line in (H + body).strip().splitlines())
+
+
+# Blocks in the fixed form: each must give every request what it gets alone.
+ACCEPTED = {
+    "token_norm_steering": loop("h[:] += 0.5 * h.norm(dim=-1, keepdim=True) * direction"),
+    "mean_norm_steering": loop("scale = h.norm(dim=-1).mean()\nh[:] += (0.5 * scale) * direction"),
+    "add_in_place": loop("h.add_(direction)\nh += direction"),
+    "replace_the_output": loop("model.decoder_blocks[1].output = h + direction"),
+    "columns": loop("h[:, :4] *= 0.5\nh[..., 0] = 0"),
+    "mean_ablation": loop("h[:] = h.mean(dim=0)"),
+    "project_out": loop("h[:] -= (h @ direction).unsqueeze(-1) * direction"),
+    "clamp_and_where": loop("h.clamp_(-1, 1)\nh[:] = torch.where(h > 0, h, 0.1 * h)"),
+    "softmax_last_dim": loop("h[:] = h.softmax(-1)"),
+    "matmul_constant": loop("h[:] = h @ matrix"),
+    "max_over_last_dim": loop("h[:] = h - h.max(dim=-1, keepdim=True).values"),
+    "largest_over_tokens": loop("h[:] = h - h.amax(dim=0)"),
+    "last_token": loop("h[-1] += direction\nh[-1:] += direction"),
+    "first_token": loop("h[0] = h[0] * 2 + h[-1]"),
+    "selection_is_a_view": "seen = nnsight.save(list())\n" + loop("last = h[-1]\nh[:] += 1\nseen.append(last.clone())\nlast += 2\nlast.mul_(0.5)"),
+    "patch_from_another_layer": loop("late = model.decoder_blocks[3].output\nlate[:] = h\nlate[-1] = h[0]"),
+    "cat_along_features": loop("late = model.decoder_blocks[3].output\nlate[:] = torch.cat([h[:, :4], late[:, 4:]], dim=-1)"),
+    "module_call_on_tokens": loop("h[:] = model.decoder_blocks[0].mix(h)"),
+    "logit_lens": "lens = nnsight.save(list())\n"
+    + "for step in tracer.all():\n"
+    + "    rows = [model.decoder_blocks[i].output[-1:] for i in range(4)]\n"
+    + "    lens.append(torch.cat([model.output_projection(torch.cat(rows[c:c + 2])) for c in (0, 2)]).argmax(-1, keepdim=True))\n",
+    "monitor_with_where": "log = nnsight.save(list())\n"
+    + loop(
+        "score = (h[-1:].float() @ probe)\n"
+        "late = model.decoder_blocks[3].output\n"
+        "steered = late[-1:] + 2.0 * late[-1:].norm(dim=-1, keepdim=True) * direction\n"
+        "late[-1:] = torch.where(score.unsqueeze(-1) > 0, steered, late[-1:])\n"
+        "log.append(score)"
+    ),
+    "step_number": loop("h[:] += (step >= 1) * 1.0 * step * direction"),
+    "prefill_readout": H + "last = nnsight.save(h[-1].clone())\nmean = nnsight.save(h.float().mean(dim=0))\n",
+    "harvest": "acts = nnsight.save([(model.decoder_blocks[i].output * 2).cpu() for i in range(4)])\n",
+    "save_dict_and_token_count": loop("x = nnsight.save({'last': h[-1].clone(), 'tokens': h.shape[0] * 1})"),
+    "first_step_only": H + "h[:] += direction\n",
+}
+
+# Blocks outside the form: each is refused, with a message that names what.
+REFUSED = {
+    "python_if": (loop("if h[-1].sum() > 0:\n    h[:] += 1"), "A Python value of a request's data"),
+    "python_float": (loop("x = float(h[-1].sum())"), "A Python value of a request's data"),
+    "item_then_branch": (loop("if h[-1].sum().item() > 0:\n    h[:] += 1"), "A Python value of a request's data"),
+    "assert": (loop("assert torch.isfinite(h[-1]).all()"), "A Python value of a request's data"),
+    "third_token": (loop("h[2] += direction"), "other than the first or the last"),
+    "all_but_first": (loop("h[1:] += direction"), "other than the first or the last"),
+    "boolean_mask": (loop("h[h > 1] = 1.0"), "Indexing a request's tokens with a value computed from them"),
+    "len": (loop("h[:] = h / len(h)"), "len() of a request's tokens"),
+    "cumsum_over_tokens": (loop("h[:] = h.cumsum(0)"), "`cumsum` on a request's tokens"),
+    "softmax_over_tokens": (loop("h[:] = h.softmax(0)"), "`softmax` on a request's tokens"),
+    "sort_over_tokens": (loop("h[:] = h.sort(dim=0).values"), "`sort` on a request's tokens"),
+    "forgot_keepdim": (loop("h[:] = h * h.norm(dim=-1)"), "different numbers of dimensions"),
+    "constant_with_token_axis": (loop("h[:] = h + table"), "a token axis of its own"),
+    "whole_block_call": (loop("h[:] = model.decoder_blocks[0](h)"), "not declared token-wise"),
+    "running_total": ("total = 0\n" + loop("total = total + h[-1]"), "Keeping `total` from one step to the next"),
+    "counter": ("n = 0\n" + loop("n += 1"), "Keeping `n` from one step to the next"),
+    "cached_constant": ("d = None\n" + loop("d = direction if d is None else d"), "Keeping `d` from one step to the next"),
+    "plain_list": ("xs = []\n" + loop("xs.append(1)"), "Keeping `xs` from one step to the next"),
+    "saved_list_read_back": ("xs = nnsight.save(list())\n" + loop("xs.append(h[-1])\ny = torch.stack(xs)"), "Reading a saved list back"),
+    "captured_tensor_written": (loop("table.add_(1.0)"), "Writing in place to `table`"),
+    "read_above_the_loop": (H + "for step in tracer.all():\n    late = model.decoder_blocks[3].output\n    late[:] += h[-1]\n", "above the step loop"),
+    "step_range": ("for step in tracer.iter[:2]:\n    h = model.decoder_blocks[1].output\n", "A range of steps"),
+    "write_to_a_view_of_a_selection": (loop("x = h[-1][:3]\nx += 1"), "view of a selection"),
+    "replace_with_a_per_request_value": (loop("model.decoder_blocks[1].output = h[-1]"), "one entry per request"),
+}
+
+
+def constants():
+    torch.manual_seed(3)
+    return dict(direction=torch.randn(D), probe=torch.randn(D), matrix=torch.randn(D, D), table=torch.randn(10, D))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("name", ACCEPTED)
+@pytest.mark.parametrize("schedule", [TOGETHER, STAGGERED], ids=["together", "staggered"])
+def test_an_accepted_block_gives_each_request_what_it_gets_alone(monkeypatch, name, schedule):
+    (ref_out, ref_saves, _), (out, saves, groups) = run(monkeypatch, ACCEPTED[name], schedule, **constants())
+    assert_close(ref_out, out)
+    assert_close(ref_saves, saves)
+    # One worker for the edit in a step, whatever step of its own each request is at.
+    assert max(groups) == 1
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_block_outside_the_form_is_refused_and_says_why(monkeypatch, name):
+    source, message = REFUSED[name]
+    ((_, errors, _),) = run(monkeypatch, source, modes=(True,), expect_error=True, **constants())
+    for rid, messages in errors.items():
+        assert messages and message in messages[0] and "without vectorized=True" in messages[0], (rid, messages)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("name", ["token_norm_steering", "mean_norm_steering", "last_token", "monitor_with_where", "logit_lens", "step_number"])
+def test_one_requests_tokens_do_not_reach_another_requests_results(monkeypatch, name):
+    torch.manual_seed(5)
+    inputs = [torch.randn(sum(n for _, n in spans), D) for spans in TOGETHER]
+    changed = [x.clone() for x in inputs]
+    changed[0][3:8] += 1.0  # request "b"'s prompt rows
+    ((out, saves, _),) = run(monkeypatch, ACCEPTED[name], modes=(True,), inputs=inputs, **constants())
+    ((out2, saves2, _),) = run(monkeypatch, ACCEPTED[name], modes=(True,), inputs=changed, **constants())
+    for rid in "ac":
+        assert_close(rows_of(TOGETHER, out, rid), rows_of(TOGETHER, out2, rid))
+        assert_close(saves.get(rid, {}), saves2.get(rid, {}))
+    assert not torch.equal(out[0][3:8], out2[0][3:8])
+
+
+@torch.no_grad()
+def test_a_request_without_the_edit_is_untouched(monkeypatch):
+    ((out, _, _),) = run(monkeypatch, ACCEPTED["last_token"], modes=(True,), without=("b",), **constants())
+    ((clean, _, _),) = run(monkeypatch, "pass", modes=(True,))
+    assert_close(rows_of(TOGETHER, clean, "b"), rows_of(TOGETHER, out, "b"))
+    assert not torch.equal(rows_of(TOGETHER, clean, "a")[0], rows_of(TOGETHER, out, "a")[0])
+
+
+@torch.no_grad()
+def test_a_block_without_a_loop_runs_a_requests_first_step_only(monkeypatch):
+    source = "seen = nnsight.save(list())\nseen.append(model.decoder_blocks[0].output[-1].clone())\n"
+    (_, ref_saves, _), (_, saves, _) = run(monkeypatch, source, STAGGERED)
+    assert_close(ref_saves, saves)
+    assert [len(saves[rid]["seen"]) for rid in "abd"] == [1, 1, 1]
+
+
+def test_every_call_the_flat_rows_take_is_the_call_on_each_requests_own_rows():
+    """Every Tensor method, over many argument patterns and four layouts of request lengths.
+
+    A call is either refused, or gives each request what the same call gives on
+    its own rows. This is what stands behind the name-based rules in `apply`.
+    """
+    torch.manual_seed(0)
+    patterns = [(), (0,), (1,), (-1,), (2,), (0, 1), (1, 0), (-1, 2, 4), (0.5,), ("tokens",), ("column",), ("request",), ("vector",), ("cube",), (0, True), (1, True), (-1, True), ((0, 1),), (2, -1)]
+    keywords = [{}, {"dim": 0}, {"dim": 1}, {"dim": -1}, {"dim": 0, "keepdim": True}, {"dim": -1, "keepdim": True}]
+    # Not Tensor calls a block makes, or not functions of the values: hooks, storage, sparse layouts, uninitialized memory, random draws.
+    skipped = {"backward", "register_hook", "register_post_accumulate_grad_hook", "share_memory", "pin_memory", "storage", "untyped_storage", "numpy", "tolist", "item", "retain_grad", "save", "data_ptr", "element_size", "apply", "map", "new", "resize", "set", "is_shared", "to_dense", "dlpack", "stft", "istft", "refine_names", "rename", "align_to", "align_as", "random", "normal", "uniform", "bernoulli", "multinomial", "cauchy", "exponential", "geometric", "log_normal", "new_empty", "slice_inverse", "storage_offset", "size", "dim", "shape"}
+    names = [n for n in dir(torch.Tensor) if not n.startswith("_") and not n.endswith("_") and callable(getattr(torch.Tensor, n)) and n not in skipped and not n.startswith("to_sparse")]
+
+    def same(a, b):
+        if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+            return a.shape == b.shape and a.dtype == b.dtype and torch.allclose(a.double(), b.double(), atol=1e-5, equal_nan=True)
+        if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
+            return len(a) == len(b) and all(same(p, q) for p, q in zip(a, b))
+        return type(a) is type(b) and bool(a == b)
+
+    accepted, wrong = 0, []
+    for lengths in ([3, 1, 5, 3], [1, 1, 1, 1], [2, 1, 4, 1], [3, 3, 3, 3]):  # mixed; all one token; as many rows as the width; equal
+        spans = [(sum(lengths[:i]), n) for i, n in enumerate(lengths)]
+        total = sum(lengths)
+        x, y, vector, cube, per_request = torch.randn(total, D), torch.randn(total, D), torch.randn(D), torch.randn(2, D, D), torch.randn(4, D)
+
+        def batch():
+            ends = torch.tensor([start + n - 1 for start, n in spans])
+            return SimpleNamespace(size=4, spans=spans, ends=ends, token_to_req=torch.repeat_interleave(torch.arange(4), torch.tensor(lengths)))
+
+        def operand(a, group, rows=None, member=None):
+            if a == "tokens":
+                return Tokens(y.clone(), group) if group else y[rows]
+            if a == "column":  # one number per token
+                return Tokens(y[:, 0].clone(), group) if group else y[rows, 0]
+            if a == "request":
+                return Requests(per_request.clone(), group) if group else per_request[member]
+            return {"vector": vector, "cube": cube}.get(a, a) if isinstance(a, str) else a
+
+        for name, args, kw in itertools.product(names, patterns, keywords):
+            if kw and args not in ((), ("tokens",)):
+                continue
+            member = getattr(torch.Tensor, name)
+            group = batch()
+            try:
+                got = getattr(Tokens(x.clone(), group), name)(*[operand(a, group) for a in args], **kw)
+            except Exception:
+                continue  # refused, or not a call of this method at all
+            alone = []
+            try:
+                for i, (start, n) in enumerate(spans):
+                    alone.append(member(x[start : start + n].clone(), *[operand(a, None, slice(start, start + n), i) for a in args], **kw))
+            except Exception:
+                wrong.append((name, args, kw, lengths, "accepted a call that raises on a request's own rows"))
+                continue
+            accepted += 1
+            parts = split(got, group) if isinstance(got, (vectorized_module.Value, list, tuple)) else [got] * 4
+            if not all(same(a, b) for a, b in zip(parts, alone)):
+                wrong.append((name, args, kw, lengths, "differs from the call on a request's own rows"))
+    assert not wrong, wrong[:10]
+    assert accepted > 1500  # the check ran on a real share of the calls

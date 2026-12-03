@@ -12,7 +12,7 @@ tracer untouched.
 from __future__ import annotations
 
 from types import CodeType
-from typing import Any, Iterator
+from typing import Any
 
 from ...intervention.interleaver import Mediator
 from ...intervention.tracer import InterleavingTracer
@@ -59,27 +59,10 @@ class VLLMTracer(InterleavingTracer):
 
     @property
     def iter(self) -> Any:
-        """As [`InterleavingTracer.iter`][nnsight.intervention.tracer.InterleavingTracer.iter]; a lifted edit loops over every step or none."""
-        from .lifted import EverySteps, LiftedMediator
+        """As [`InterleavingTracer.iter`][nnsight.intervention.tracer.InterleavingTracer.iter]; a vectorized edit loops over every step or none."""
+        from .vectorized import EverySteps, VectorMediator
 
-        return EverySteps() if isinstance(Mediator.running(), LiftedMediator) else super().iter
-
-    def where(self, condition: Any) -> Iterator[None]:
-        """Run the loop's body once if ``condition`` holds: ``for _ in tracer.where(condition):``.
-
-        In a block for one request that is an ``if``. In a
-        ``model.edit(lifted=True)`` block, whose values stand for every
-        request's, the body runs once for the requests the condition holds
-        for, and what it writes, saves and appends reaches those requests only
-        (see [`nnsight.modeling.vllm.lifted`][nnsight.modeling.vllm.lifted]).
-        """
-        from .lifted import LiftedMediator
-
-        mediator = Mediator.current("tracer.where")
-        if isinstance(mediator, LiftedMediator):
-            yield from mediator.where(condition)
-        elif condition:
-            yield
+        return EverySteps() if isinstance(Mediator.running(), VectorMediator) else super().iter
 
     def prepare(self, code: CodeType) -> tuple:
         """Build the trace's workers and combined call input, without running the model.

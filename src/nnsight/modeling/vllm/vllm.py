@@ -723,7 +723,7 @@ class VLLM(Remotable):
         api_key: str | None = None,
         backend: Any = None,
         batched: bool = False,
-        lifted: bool = False,
+        vectorized: bool = False,
     ) -> Any:
         """Install a block on the engine, to run for every request it handles.
 
@@ -780,14 +780,15 @@ class VLLM(Remotable):
                 per step, so it follows generation without ``tracer.iter``.
                 A request that also runs a trace or another edit gets a worker
                 of its own for it. See [`nnsight.modeling.vllm.batched`][nnsight.modeling.vllm.batched].
-            lifted: Run a block written for one request once per engine step
-                for every request running it. The block reads and writes as an
-                ordinary edit does, its values standing for every request's;
-                a per-request condition is written
-                ``for _ in tracer.where(condition):`` and a value with no one
-                Python value across the requests raises. Without
+            vectorized: Run a block written for one request, in a fixed form,
+                once per engine step for every request running it. The block
+                reads and writes as an ordinary edit does; a choice per request
+                is written ``torch.where(condition, a, b)``, and it keeps no
+                Python state from one step to the next. A block outside the
+                form is refused when it first runs; without this option it
+                runs once per request and takes any Python. Without
                 ``tracer.all()`` it runs a request's first step only. See
-                [`nnsight.modeling.vllm.lifted`][nnsight.modeling.vllm.lifted].
+                [`nnsight.modeling.vllm.vectorized`][nnsight.modeling.vllm.vectorized].
 
         Returns:
             ``(tracer, edit)`` — the tracer, whose ``iter``/``all`` is what lets
@@ -830,12 +831,12 @@ class VLLM(Remotable):
             )
         if name is not None and not isinstance(name, str):
             raise TypeError(f"edit name must be a string, got {type(name).__name__}")
-        if (batched or lifted) and serve is not None:
-            raise NotImplementedError("batched=True and lifted=True install through this process's engine; serve= does not carry them yet")
-        if batched and lifted:
-            raise ValueError("an edit is batched (written over the group) or lifted (written for one request), not both")
+        if (batched or vectorized) and serve is not None:
+            raise NotImplementedError("batched=True and vectorized=True install through this process's engine; serve= does not carry them yet")
+        if batched and vectorized:
+            raise ValueError("an edit is batched (written over the group) or vectorized (written for one request), not both")
         return RegisteringTracer(
-            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache, batched=batched, lifted=lifted
+            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache, batched=batched, vectorized=vectorized
         )
 
     @staticmethod
