@@ -41,6 +41,7 @@ from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unw
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batched import BatchContext, GroupMediator, span_of
+from ..lifted import ABSENT, LiftedMediator, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -190,6 +191,10 @@ class Requests:
         # many steps have formed groups, which names a group the same on every
         # pipeline stage; where the group's index tensors go.
         self.state: dict[str, dict] = {}
+        # Lifted edits (see `..lifted`), which are batched edits too:
+        # registration id -> whether the block loops over the steps, learned
+        # from its first run. Their `state` counts each request's steps.
+        self.lifted: dict[str, bool] = {}
         self.groups: list = []
         self.serial = 0
         self.device = device
@@ -208,16 +213,20 @@ class Requests:
         persistent_objects: dict,
         name: str | None = None,
         batched: bool = False,
+        lifted: bool = False,
     ) -> None:
         """Take a block the engine should run for every request from now on.
 
         ``batched`` runs it once per step over its requests (see ``..batched``)
-        rather than once per request.
+        rather than once per request. ``lifted`` does too, for a block written
+        for one request (see ``..lifted``).
         """
         self.templates[registration_id] = loads(payload, persistent_objects=persistent_objects)
         self.names[registration_id] = name
-        if batched:
+        if batched or lifted:
             self.state[registration_id] = {}
+        if lifted:
+            self.lifted[registration_id] = False
 
     def unregister(self, registration_id: str) -> None:
         """Stop running a block and forget anything it has not handed back."""
@@ -225,6 +234,7 @@ class Requests:
         self.names.pop(registration_id, None)
         self.close([group for group in self.groups if group.registration == registration_id])
         self.state.pop(registration_id, None)
+        self.lifted.pop(registration_id, None)
         for request in self.requests.values():
             if registration_id in request.groups:
                 request.groups.remove(registration_id)
@@ -406,7 +416,7 @@ class Requests:
                 offset += tokens
             requests = [request for request, _, _, _ in members]
             batch = BatchContext(requests, spans, self.state[registration_id], self.device)
-            mediator = GroupMediator(
+            mediator = (LiftedMediator if registration_id in self.lifted else GroupMediator)(
                 self.templates[registration_id], registration_id, requests, batch,
                 rows=span_of([(row, 1) for _, row, _, _ in members], self.device),
                 name=f"batch-{requests[0].id}-{self.serial}-{len(self.groups)}",
@@ -427,6 +437,13 @@ class Requests:
             if request is not None:
                 alone = len(request.groups) == 1 and not request.copies and request.mediator is None
                 for registration_id in request.groups:
+                    if registration_id in self.lifted:
+                        # A block that does not loop over the steps runs a
+                        # request's first step only, as it does on one request.
+                        steps = self.state[registration_id]
+                        steps[request.id] = steps.get(request.id, 0) + 1
+                        if steps[request.id] > 1 and not self.lifted[registration_id]:
+                            continue
                     if alone:
                         pooled.setdefault(registration_id, []).append((request, row, start, tokens))
                     else:
@@ -535,7 +552,11 @@ class Requests:
             self.groups.remove(group)
             self.finish_dangling(group, quiet=True)
             error = _error(group)
-            if error is None and _saved(group):
+            if isinstance(group, LiftedMediator):
+                self.lifted[group.registration] = self.lifted.get(group.registration, False) or group.looped
+                if error is None:
+                    self.deliver(group)
+            elif error is None and _saved(group):
                 error = capture_exception(ValueError(
                     f"a batched edit sends its values home through tracer.batch.save/append/save_spans, "
                     f"one per request; .save() on {sorted(_saved(group))!r} has no request to go to"
@@ -546,6 +567,22 @@ class Requests:
                     shelf["error"] = error
             if self.release is not None:
                 self.release(group.name)
+
+    def deliver(self, group: Any) -> None:
+        """Send each request of a lifted edit's step its part of what the block saved.
+
+        A saved list grows by the step's items; any other saved value replaces
+        the one the step before left, as a variable bound in a loop does.
+        """
+        for name, value in _saved(group).items():
+            for request, part in zip(group.members, split(value, group.batch)):
+                shelf = request.shelf.get(group.registration)
+                if shelf is None or part is ABSENT:
+                    continue
+                if isinstance(value, list):
+                    shelf["saves"].setdefault(name, []).extend(part)
+                else:
+                    shelf["saves"][name] = part
 
     def serve_result(self, mediator: Any, output: Any) -> None:
         """Hand a finished request's output to a worker parked on ``tracer.result``.
@@ -1213,7 +1250,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
     # ------------------------------------------------------------------
 
     def nnsight_register(
-        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False
+        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False, lifted: bool = False
     ) -> None:
         """Keep a block and run it for every request from now on.
 
@@ -1224,7 +1261,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         ``batched`` runs it once per step over its requests (see ``..batched``).
         """
         self.nnsight_requests.register(
-            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched
+            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched, lifted=lifted
         )
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:

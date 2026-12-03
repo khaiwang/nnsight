@@ -723,6 +723,7 @@ class VLLM(Remotable):
         api_key: str | None = None,
         backend: Any = None,
         batched: bool = False,
+        lifted: bool = False,
     ) -> Any:
         """Install a block on the engine, to run for every request it handles.
 
@@ -779,6 +780,14 @@ class VLLM(Remotable):
                 per step, so it follows generation without ``tracer.iter``.
                 A request that also runs a trace or another edit gets a worker
                 of its own for it. See [`nnsight.modeling.vllm.batched`][nnsight.modeling.vllm.batched].
+            lifted: Run a block written for one request once per engine step
+                for every request running it. The block reads and writes as an
+                ordinary edit does, its values standing for every request's;
+                a per-request condition is written
+                ``for _ in tracer.where(condition):`` and a value with no one
+                Python value across the requests raises. Without
+                ``tracer.all()`` it runs a request's first step only. See
+                [`nnsight.modeling.vllm.lifted`][nnsight.modeling.vllm.lifted].
 
         Returns:
             ``(tracer, edit)`` — the tracer, whose ``iter``/``all`` is what lets
@@ -821,10 +830,12 @@ class VLLM(Remotable):
             )
         if name is not None and not isinstance(name, str):
             raise TypeError(f"edit name must be a string, got {type(name).__name__}")
-        if batched and serve is not None:
-            raise NotImplementedError("batched=True installs through this process's engine; serve= does not carry it yet")
+        if (batched or lifted) and serve is not None:
+            raise NotImplementedError("batched=True and lifted=True install through this process's engine; serve= does not carry them yet")
+        if batched and lifted:
+            raise ValueError("an edit is batched (written over the group) or lifted (written for one request), not both")
         return RegisteringTracer(
-            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache, batched=batched
+            self, backend=backend, serve=serve, api_key=api_key, name=name, cache=cache, batched=batched, lifted=lifted
         )
 
     @staticmethod
