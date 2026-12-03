@@ -25,6 +25,7 @@ thread too, between steps, which is what lets it resume a worker to serve
 from __future__ import annotations
 
 import copy
+import functools
 import re
 import warnings
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -408,15 +409,19 @@ class Requests:
                         raise
                     mediator.exception = exception
 
-        def group(registration_id: str, members: list) -> None:
-            """Start one batched edit's worker for this step over ``members`` (request, row, start, tokens)."""
+        def group(registration_id: str, members: list, step: int | None = None) -> None:
+            """Start one batched edit's worker for this step over ``members`` (request, row, start, tokens).
+
+            ``step`` is the step of their own generation the members of a lifted edit are at.
+            """
             spans, offset = [], 0
             for _, _, _, tokens in members:
                 spans.append((offset, tokens))
                 offset += tokens
             requests = [request for request, _, _, _ in members]
             batch = BatchContext(requests, spans, self.state[registration_id], self.device)
-            mediator = (LiftedMediator if registration_id in self.lifted else GroupMediator)(
+            kind = GroupMediator if step is None else functools.partial(LiftedMediator, step=step)
+            mediator = kind(
                 self.templates[registration_id], registration_id, requests, batch,
                 rows=span_of([(row, 1) for _, row, _, _ in members], self.device),
                 name=f"batch-{requests[0].id}-{self.serial}-{len(self.groups)}",
@@ -437,22 +442,27 @@ class Requests:
             if request is not None:
                 alone = len(request.groups) == 1 and not request.copies and request.mediator is None
                 for registration_id in request.groups:
+                    step = None
                     if registration_id in self.lifted:
-                        # A block that does not loop over the steps runs a
-                        # request's first step only, as it does on one request.
+                        # A lifted edit groups the requests at the same step
+                        # of their own generation. A request its block failed
+                        # for (a negative count) runs it no more, and a block
+                        # that does not loop over the steps runs a request's
+                        # first step only, as it does on one request.
                         steps = self.state[registration_id]
-                        steps[request.id] = steps.get(request.id, 0) + 1
-                        if steps[request.id] > 1 and not self.lifted[registration_id]:
+                        step = steps.get(request.id, 0)
+                        if step < 0 or (step > 0 and not self.lifted[registration_id]):
                             continue
+                        steps[request.id] = step + 1
                     if alone:
-                        pooled.setdefault(registration_id, []).append((request, row, start, tokens))
+                        pooled.setdefault((registration_id, step), []).append((request, row, start, tokens))
                     else:
-                        group(registration_id, [(request, row, start, tokens)])
+                        group(registration_id, [(request, row, start, tokens)], step)
                 for mediator in request.workers():
                     take(mediator, row, [start, tokens])
             start += tokens
-        for registration_id, members in pooled.items():
-            group(registration_id, members)
+        for (registration_id, step), members in pooled.items():
+            group(registration_id, members, step)
         if self.groups:
             self.serial += 1
 
@@ -574,10 +584,18 @@ class Requests:
         A saved list grows by the step's items; any other saved value replaces
         the one the step before left, as a variable bound in a loop does.
         """
+        dead = group.batch.dead
+        # A request the block failed for alone gets that error and runs it no more.
+        for member, error in dead.items():
+            request = group.members[member]
+            self.state[group.registration][request.id] = -1
+            shelf = request.shelf.get(group.registration)
+            if shelf is not None and shelf["error"] is None:
+                shelf["error"] = capture_exception(error)
         for name, value in _saved(group).items():
-            for request, part in zip(group.members, split(value, group.batch)):
+            for member, (request, part) in enumerate(zip(group.members, split(value, group.batch))):
                 shelf = request.shelf.get(group.registration)
-                if shelf is None or part is ABSENT:
+                if shelf is None or part is ABSENT or member in dead:
                     continue
                 if isinstance(value, list):
                     shelf["saves"].setdefault(name, []).extend(part)

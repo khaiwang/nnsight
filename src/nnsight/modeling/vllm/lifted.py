@@ -22,7 +22,15 @@ the call and never on the data:
   one position per request and gives `Requests`. ``sum``/``mean``/``amax``/
   ``amin`` over the token axis are one segment reduction and give `Requests`.
 * Any other call on `Tokens` is run for each request on its own rows and the
-  results are joined: slower, and exact.
+  results are joined, or kept one per request (`Ragged`) when they do not
+  join: slower, and exact. A request whose own call raises there gets that
+  error and leaves the group; the others go on.
+
+The requests of one group are at the same step of their own generation, so
+``for step in tracer.all()`` gives each the step it would see alone. Each step
+runs the block afresh: a Python variable the loop body rebinds or a container
+it fills is not there on the next step, and a block that relies on one is
+refused (a saved list, which each request collects, is the exception).
 
 A value that would need one Python truth value for all requests (``if x:``,
 ``float(x)``) raises. A per-request condition is written
@@ -40,6 +48,8 @@ import torch
 from torch import vmap
 
 from ...intervention.interleaver import Call, Event, Pending
+from greenlet import getcurrent
+
 from ...intervention.iterator import Iterations
 from ...tracing.tracer import save as mark_saved
 from .batched import GroupMediator
@@ -81,6 +91,8 @@ def _map(value: Any, fn: Callable[["Lifted"], Any]) -> Any:
     """``value`` with every lifted value in it replaced by ``fn`` of it."""
     if isinstance(value, Lifted):
         return fn(value)
+    if isinstance(value, _StepItems):
+        value._refuse()
     if isinstance(value, tuple) and hasattr(value, "_fields"):
         return type(value)(*(_map(item, fn) for item in value))
     if isinstance(value, (list, tuple)):
@@ -99,6 +111,16 @@ def _lifted(value: Any) -> list:
 def _over(mask: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor:
     """A mask along ``tensor``'s first dimension, shaped to broadcast over the rest."""
     return mask.view(-1, *[1] * (tensor.dim() - 1))
+
+
+def _mask(batch: Any) -> Optional[torch.Tensor]:
+    """``[G]`` bool, the requests a write reaches now: those the open ``tracer.where`` conditions hold for and that have not failed; ``None`` for all."""
+    mask = batch.masks[-1] if batch.masks else None
+    if batch.dead:
+        alive = torch.ones(batch.size, dtype=torch.bool, device=batch.token_to_req.device)
+        alive[list(batch.dead)] = False
+        mask = alive if mask is None else mask & alive
+    return mask
 
 
 class Lifted:
@@ -199,55 +221,81 @@ class Tokens(Lifted):
     ndim = property(lambda self: self.physical.dim())
 
     @property
-    def shape(self) -> torch.Size:
-        lengths = {length for _, length in self.batch.spans}
-        if len(lengths) != 1:
-            raise ValueError("the requests of this step have different numbers of tokens, so this value has no one shape")
-        return torch.Size((lengths.pop(), *self.physical.shape[1:]))
+    def shape(self) -> tuple:
+        """One request's shape. Its first entry, the request's number of tokens, is a value per request."""
+        lengths = torch.tensor([length for _, length in self.batch.spans], device=self.physical.device)
+        return (Requests(lengths, self.batch), *self.physical.shape[1:])
 
     def __len__(self) -> int:
-        return self.shape[0]
+        raise TypeError("the requests of a lifted edit have different numbers of tokens; use `.shape[0]`, a value per request")
 
-    def _positions(self, first: Any) -> torch.Tensor:
+    def _positions(self, first: Any) -> Optional[torch.Tensor]:
         """Where ``x[first]`` reads in the group's rows: ``[G]`` for an int, ``[G, k]`` for a slice.
 
-        Each request must select the same number of tokens; built once per
-        step for each distinct index.
+        ``None`` when the requests do not all select the same number of
+        tokens, or the index is of another kind: the caller then selects for
+        each request. A request an int index is out of range for fails alone.
+        Built once per step for each distinct index.
         """
         batch = self.batch
+        if not isinstance(first, (int, slice)) or isinstance(first, bool):
+            return None
         key = (first.start, first.stop, first.step) if isinstance(first, slice) else first
         if key not in batch.positions:
+            short = []  # the requests an int index is out of range for
             if isinstance(first, int):
-                picked = [[start + range(length)[first]] for start, length in batch.spans]
-            elif isinstance(first, slice):
-                picked = [[start + offset for offset in range(*first.indices(length))] for start, length in batch.spans]
-                if len({len(rows) for rows in picked}) != 1:
-                    raise ValueError(f"[{first.start}:{first.stop}] selects a different number of tokens from requests of different lengths")
+                picked = []
+                for member, (start, length) in enumerate(batch.spans):
+                    if -length <= first < length:
+                        picked.append([start + first % length])
+                    else:
+                        short.append((member, length))
+                        picked.append([start])  # read for no one
             else:
-                raise NotImplementedError(f"indexing the tokens of a lifted value with {type(first).__name__}")
-            positions = torch.tensor(picked, dtype=torch.int64, device=self.physical.device)
-            batch.positions[key] = positions[:, 0] if isinstance(first, int) else positions
-        return batch.positions[key]
+                picked = [[start + offset for offset in range(*first.indices(length))] for start, length in batch.spans]
+            if len({len(rows) for rows in picked}) != 1:
+                batch.positions[key] = (None, short)
+            else:
+                positions = torch.tensor(picked, dtype=torch.int64, device=self.physical.device)
+                batch.positions[key] = (positions[:, 0] if isinstance(first, int) else positions, short)
+        positions, short = batch.positions[key]
+        if short:  # they fail, unless an open ``tracer.where`` already leaves them out
+            flagged = batch.masks[-1].tolist() if batch.masks else None
+            for member, length in short:
+                if flagged is None or flagged[member]:
+                    batch.dead.setdefault(member, IndexError(f"index {first} is out of bounds for dimension 0 with size {length}"))
+        return positions
 
     def __getitem__(self, index: Any) -> Lifted:
         first, rest = (index[0], index[1:]) if isinstance(index, tuple) else (index, ())
-        if _all_tokens(first):
+        if _all_tokens(first) and not _lifted(index):
             return Tokens(self.physical[index], self.batch)
-        rows, where = self.physical, (self._positions(first), *rest)
+        positions = None if _lifted(index) else self._positions(first)
+        if positions is None:
+            return _loop(lambda tensor, index: tensor[index], "getitem", (self, index), {}, self.batch)
+        rows, where = self.physical, (positions, *rest)
         selected = Requests(None, self.batch, read=lambda: rows[where], write=lambda new: rows.__setitem__(where, new))
         selected.origin = (rows, repr(index))
         return selected
 
     def __setitem__(self, index: Any, value: Any) -> None:
         first, rest = (index[0], index[1:]) if isinstance(index, tuple) else (index, ())
-        mask = self.batch.masks[-1] if self.batch.masks else None
+        mask = _mask(self.batch)
         if isinstance(value, Requests) and value.origin is not None and value.origin[0] is self.physical and value.origin[1] == repr(index):
             return  # ``x[-1:] += y`` stores back the selection it already wrote through
-        if _all_tokens(first):
+        whole = _all_tokens(first) and not _lifted(index)
+        if isinstance(value, Ragged) or (not whole and (_lifted(index) or self._positions(first) is None)):
+            _loop(_assign, "setitem_", (self, index, value), {}, self.batch)
+            return
+        if whole:
             target = self.physical[index]
             if isinstance(value, Tokens) and value.physical.data_ptr() == target.data_ptr() and value.physical.shape == target.shape:
                 return  # ``x[:] += y`` stores back what it wrote in place
-            new = _rows(value, target.dim(), self.batch)
+            try:
+                new = _rows(value, target.dim(), self.batch)
+            except _NoGroupForm:
+                _loop(_assign, "setitem_", (self, index, value), {}, self.batch)
+                return
             if mask is None:
                 self.physical[index] = new
             else:
@@ -255,13 +303,46 @@ class Tokens(Lifted):
                 target.copy_(torch.where(keep, torch.as_tensor(new, dtype=target.dtype, device=target.device), target))
             return
         if isinstance(value, Tokens):
-            raise TypeError("a selection of tokens takes one value per request")
+            _loop(_assign, "setitem_", (self, index, value), {}, self.batch)
+            return
         positions = self._positions(first)
         new = value.physical if isinstance(value, Requests) else value
+        mask = _mask(self.batch)  # again: the index may have failed a request
         if mask is not None:
             positions = positions[mask]
             new = new[mask] if isinstance(value, Requests) else new
         self.physical[(positions, *rest)] = new
+
+
+class Ragged(Lifted):
+    """One value per request, each held on its own: ``parts[i]`` is request ``i``'s, ``None`` for a request that has none.
+
+    What a per-request call gives when its results do not join into one
+    tensor: tensors of different shapes, views of each request's own rows
+    (which stay views, so a write to one reaches the model), or Python values.
+    Every call on one runs per request.
+    """
+
+    def __init__(self, parts: list, batch: Any) -> None:
+        super().__init__(None, batch)
+        self.parts = parts
+
+    @property
+    def physical(self) -> torch.Tensor:
+        raise TypeError("this value is held per request in a lifted edit and has no form over the group")
+
+    dtype = property(lambda self: next(part for part in self.parts if part is not None).dtype)
+    device = property(lambda self: next(part for part in self.parts if part is not None).device)
+
+    def __getitem__(self, index: Any) -> Any:
+        return _loop(lambda part, index: part[index], "getitem", (self, index), {}, self.batch)
+
+    def __setitem__(self, index: Any, value: Any) -> None:
+        _loop(_assign, "setitem_", (self, index, value), {}, self.batch)
+
+
+def _assign(target: Any, index: Any, value: Any) -> None:
+    target[index] = value
 
 
 def _all_tokens(first: Any) -> bool:
@@ -281,14 +362,18 @@ def _rows(value: Any, rank: int, batch: Any) -> Any:
     if isinstance(value, Requests):
         own = value.physical.dim() - 1
         if own > rank or (own == rank and value.physical.shape[1] != 1):
-            raise ValueError(f"a per-request value of shape {tuple(value.shape)} does not broadcast over each request's tokens")
+            raise _NoGroupForm
         rows = value.physical.index_select(0, batch.token_to_req)
         if own == rank:
             return rows.squeeze(1)
         return rows.view(len(rows), *[1] * (rank - 1 - own), *rows.shape[1:])
     if isinstance(value, torch.Tensor) and (value.dim() > rank or (value.dim() == rank and value.shape[0] != 1)):
-        raise ValueError(f"a constant of shape {tuple(value.shape)} has a token axis of its own and cannot meet each request's tokens")
+        raise _NoGroupForm
     return value
+
+
+class _NoGroupForm(Exception):
+    """An operand has a token axis of its own, which the flat rows cannot line up with: the call runs per request."""
 
 
 def _wrap(value: Any, batch: Any, rows: int, kind: type) -> Any:
@@ -307,11 +392,16 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
     name = getattr(func, "__name__", "")
     name = _OPERATORS.get(name, name)
     found = _lifted((args, kwargs))
+    batch = found[0].batch
+    if any(isinstance(value, Ragged) for value in found):
+        return _loop(func, name, args, kwargs, batch)
     if not any(isinstance(value, Tokens) for value in found):
         return _each(func, name, args, kwargs)
-    batch = found[0].batch
     whole = isinstance(args[0], Tokens) if args else False
     alone = whole and len(found) == 1
+    if alone and not _inplace(name) and _keeps_tokens(func, args, kwargs, view=True):
+        # A view of the rows that leaves the token axis alone (``unsqueeze(-1)``): the same view of all of them.
+        return Tokens(func(args[0].physical, *args[1:], **kwargs), batch)
     # A name with a reducing overload too (``max``) is taken as the reduction.
     pointwise = name in _tagged(torch.Tag.pointwise) and name not in _tagged(torch.Tag.reduction)
     if (
@@ -322,7 +412,10 @@ def apply(func: Callable, args: tuple, kwargs: dict) -> Any:
         # Normalizing along a dimension other than the tokens' treats each row alone.
         or (name in _ALONG and alone and kwargs.get("dim", args[1] if len(args) > 1 else None) not in (None, 0, -args[0].physical.dim()))
     ):
-        return _flat(func, name, args, kwargs, batch, check=pointwise)
+        try:
+            return _flat(func, name, args, kwargs, batch, check=pointwise)
+        except _NoGroupForm:
+            return _loop(func, name, args, kwargs, batch)
     if name in _tagged(torch.Tag.reduction) and alone:
         if _keeps_tokens(func, args, kwargs):
             return _flat(func, name, args, kwargs, batch, check=False)
@@ -352,10 +445,11 @@ def _each(func: Callable, name: str, args: tuple, kwargs: dict) -> Any:
         if target._read is not None and target._write is None:
             raise TypeError("a view of a selection of tokens is not written in place in a lifted edit; write the selection itself")
         held = tensors[0]
-        if batch.masks:  # written on a copy, kept for the requests the condition holds for
+        mask = _mask(batch)
+        if mask is not None:  # written on a copy, kept for the requests the condition holds for
             tensors[0] = held.clone()
             run(tensors)
-            new = torch.where(_over(batch.masks[-1], held), tensors[0], held)
+            new = torch.where(_over(mask, held), tensors[0], held)
         else:
             run(tensors)
             new = held
@@ -364,7 +458,13 @@ def _each(func: Callable, name: str, args: tuple, kwargs: dict) -> Any:
         elif new is not held:
             held.copy_(new)
         return target
-    out = run(tensors)
+    try:
+        out = run(tensors)
+    except Exception:
+        # No batched form (``vmap`` has none for this call, or it needs a
+        # Python value of the data): each request's own call, which raises
+        # for the requests it would raise for alone.
+        return _loop(func, name, _map_slots(args, found), _map_slots(kwargs, found), batch)
     if isinstance(out, torch.Tensor) and any(
         value._read is not None and out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
         for value, tensor in zip(found, tensors)
@@ -407,10 +507,11 @@ def _flat(func: Callable, name: str, args: tuple, kwargs: dict, batch: Any, chec
     if not isinstance(args[0], Tokens):
         raise TypeError("a per-request value cannot be written in place with a value per token")
     kwargs = {key: lower(value) for key, value in kwargs.items()}
-    if batch.masks:  # written on a copy, kept for the rows of the requests the condition holds for
+    mask = _mask(batch)
+    if mask is not None:  # written on a copy, kept for the rows of the requests the condition holds for
         lowered[0] = target.physical.clone()
         func(*lowered, **kwargs)
-        target.physical.copy_(torch.where(_over(batch.masks[-1][batch.token_to_req], lowered[0]), lowered[0], target.physical))
+        target.physical.copy_(torch.where(_over(mask[batch.token_to_req], lowered[0]), lowered[0], target.physical))
     else:
         func(*lowered, **kwargs)
     return target
@@ -419,18 +520,29 @@ def _flat(func: Callable, name: str, args: tuple, kwargs: dict, batch: Any, chec
 _KEEPS: dict = {}
 
 
-def _keeps_tokens(func: Callable, args: tuple, kwargs: dict) -> bool:
-    """Whether this reduction leaves the token axis in place, read from the shape it gives.
+def _keeps_tokens(func: Callable, args: tuple, kwargs: dict, view: bool = False) -> bool:
+    """Whether this call leaves the token axis in place, read from the shape it gives.
 
-    Decided on zeros with two and with three rows: a reduction that keeps the
-    first dimension gives two and three back. Once per distinct call.
+    Decided on zeros with two and with three rows: a call that keeps the
+    first dimension gives two and three back. With ``view``, the result must
+    also be a view of its input, which cannot have computed across rows. Once
+    per distinct call.
     """
     rows = args[0].physical
-    key = (func, repr(args[1:]), repr(sorted(kwargs.items())), rows.shape[1:], rows.dtype)
+    try:
+        key = (func, view, repr(args[1:]), repr(sorted(kwargs.items())), rows.shape[1:], rows.dtype)
+    except Exception:
+        return False
     if key not in _KEEPS:
         def leading(count: int) -> Any:
-            out = func(rows.new_zeros((count, *rows.shape[1:])), *args[1:], **kwargs)
-            return out.shape[:1] if isinstance(out, torch.Tensor) else None
+            given = rows.new_zeros((count, *rows.shape[1:]))
+            try:
+                out = func(given, *args[1:], **kwargs)
+            except Exception:
+                return None
+            if not isinstance(out, torch.Tensor) or (view and out.untyped_storage().data_ptr() != given.untyped_storage().data_ptr()):
+                return None
+            return out.shape[:1]
 
         _KEEPS[key] = leading(2) == (2,) and leading(3) == (3,)
     return _KEEPS[key]
@@ -462,42 +574,71 @@ def _segment(name: str, args: tuple, kwargs: dict, batch: Any) -> Optional[Reque
 
 
 def _loop(func: Callable, name: str, args: tuple, kwargs: dict, batch: Any) -> Any:
-    """A call with no form over the flat rows: run for each request on its own rows, and joined."""
+    """A call with no form over the group: run for each request on its own values, and joined.
+
+    A request the call raises for fails alone (``batch.dead``): it gets the
+    error, and nothing more is written or saved for it.
+    """
     found = _lifted((args, kwargs))
     inplace = _inplace(name)
-    if inplace and not isinstance(found[0], Tokens):
-        raise TypeError("a per-request value cannot be written in place with a value per token")
-    flagged = batch.masks[-1].tolist() if batch.masks and inplace else [True] * batch.size
-    held = {id(value): value.physical for value in found}
-    outs = []
-    for index, (start, length) in enumerate(batch.spans):
-        if flagged[index]:
-            own = lambda value: held[id(value)][start : start + length] if isinstance(value, Tokens) else held[id(value)][index]
-            one_args, one_kwargs = _map((args, kwargs), own)
-            out = func(*one_args, **one_kwargs)
-            if not inplace and isinstance(out, torch.Tensor) and any(
-                out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr() for tensor in held.values()
-            ):
-                # For one request this is a view; joined over the group it
-                # would be a copy that later writes miss.
-                raise NotImplementedError(f"`{name}` gives a view of each request's tokens, which a lifted edit has no form for over the group")
-            outs.append(out)
+    target = found[0]
+    if inplace and isinstance(target, Requests) and target._read is not None and target._write is None:
+        raise TypeError("a view of a selection of tokens is not written in place in a lifted edit; write the selection itself")
+    mask = _mask(batch)
+    flagged = [True] * batch.size if mask is None else mask.tolist()
+    held = {id(value): value.physical for value in found if not isinstance(value, Ragged)}
+
+    def own(value: Lifted, member: int, start: int, length: int) -> Any:
+        if isinstance(value, Ragged):
+            return value.parts[member]
+        return held[id(value)][start : start + length] if isinstance(value, Tokens) else held[id(value)][member]
+
+    outs: list = []
+    for member, (start, length) in enumerate(batch.spans):
+        out = None
+        # A request an open ``tracer.where`` leaves out is not written, and
+        # what the call gives or raises for it is no one's.
+        if member not in batch.dead and (flagged[member] or not inplace):
+            try:
+                one_args, one_kwargs = _map((args, kwargs), lambda value: own(value, member, start, length))
+                out = func(*one_args, **one_kwargs)
+            except Exception as error:
+                if flagged[member]:
+                    batch.dead[member] = error
+        outs.append(out)
     if inplace:
-        return found[0]
-    return _join(outs, batch)
+        if isinstance(target, Requests) and target._write is not None:
+            target._write(held[id(target)])  # the selection's rows, written per request above
+        return target
+    return _join(outs, batch, list(held.values()))
 
 
-def _join(outs: list, batch: Any) -> Any:
-    first = outs[0]
-    if isinstance(first, torch.Tensor):
-        if all(out.dim() and len(out) == length for out, (_, length) in zip(outs, batch.spans)):
-            return Tokens(torch.cat(outs), batch)
-        if len({out.shape for out in outs}) == 1:
-            return Requests(torch.stack(outs), batch)
-        raise ValueError("this call gives the requests results of different shapes, which a lifted edit cannot hold")
-    if isinstance(first, (list, tuple)):
-        return type(first)(_join(list(items), batch) for items in zip(*outs))
-    return first
+def _join(outs: list, batch: Any, inputs: list) -> Any:
+    """Per-request results as one value: `Tokens` or `Requests` when they fit one, `Ragged` otherwise."""
+    live = [out for out in outs if out is not None]
+    if not live:
+        return Ragged(outs, batch)
+    first = live[0]
+    if isinstance(first, (list, tuple)) and all(type(out) is type(first) and len(out) == len(first) for out in live):
+        columns = [[None if out is None else out[position] for out in outs] for position in range(len(first))]
+        joined = [_join(column, batch, inputs) for column in columns]
+        return type(first)(*joined) if hasattr(first, "_fields") else type(first)(joined)
+    if not all(isinstance(out, torch.Tensor) for out in live):
+        try:
+            if all(type(out) is type(first) and out == first for out in live):
+                return first  # the same Python value for every request (``x.dim()``)
+        except Exception:
+            pass
+        return Ragged(outs, batch)
+    stores = {tensor.untyped_storage().data_ptr() for tensor in inputs}
+    if len(live) < len(outs) or any(out.untyped_storage().data_ptr() in stores for out in live):
+        # Views of the requests' own rows stay views; a failed request has no part.
+        return Ragged(outs, batch)
+    if all(out.dim() and len(out) == length for out, (_, length) in zip(outs, batch.spans)) and len({out.shape[1:] for out in outs}) == 1:
+        return Tokens(torch.cat(outs), batch)
+    if len({out.shape for out in outs}) == 1:
+        return Requests(torch.stack(outs), batch)
+    return Ragged(outs, batch)
 
 
 def split(value: Any, batch: Any) -> list:
@@ -509,7 +650,9 @@ def split(value: Any, batch: Any) -> list:
     requests the condition held for. Anything else is the same for all.
     """
     if isinstance(value, Lifted):
-        if isinstance(value, Requests):
+        if isinstance(value, Ragged):
+            parts = [ABSENT if part is None else part for part in value.parts]
+        elif isinstance(value, Requests):
             parts = list(value.physical.unbind(0))
         else:
             parts = list(value.physical.split([length for _, length in batch.spans]))
@@ -517,7 +660,7 @@ def split(value: Any, batch: Any) -> list:
             parts = [part if kept else ABSENT for part, kept in zip(parts, value.mask.tolist())]
         return parts
     if isinstance(value, list):
-        items = [split(item, batch) for item in value]
+        items = [split(item, batch) for item in list.__iter__(value)]
         return [[parts[index] for parts in items if parts[index] is not ABSENT] for index in range(batch.size)]
     if isinstance(value, tuple):
         items = [split(item, batch) for item in value]
@@ -531,15 +674,95 @@ def split(value: Any, batch: Any) -> list:
 class EverySteps(Iterations):
     """``tracer.iter`` in a lifted edit: ``tracer.all()`` only.
 
-    The step's requests are at different steps of their own, so a range of
-    steps would select some of them.
-    ponytail: refused; filter the group by each request's step count if a workload needs ranges.
+    A group is the requests at one step of their own, and a worker runs one
+    step: the loop gives that step's number, lets the body run once, and
+    parks. Before it parks it checks that the body left no Python state the
+    next step would need (see `_carried`).
+    ponytail: ranges refused; a range is a filter on the group's step once a workload needs one.
     """
 
     def __getitem__(self, key: Any) -> Iterations:
         if not (isinstance(key, slice) and key == slice(None)):
             raise NotImplementedError("a lifted edit loops over every step (tracer.all()) or none; tracer.iter ranges are not supported")
-        return super().__getitem__(key)
+        return self
+
+    def __iter__(self) -> Iterator[int]:
+        mediator = getcurrent().mediator()
+        lcls, store, step = mediator.lcls, mediator.batch.state, mediator.step
+        for name, value in list(lcls.items()):
+            if type(value) is list and id(value) in mediator.saves:
+                lcls[name] = items = _StepItems(value)
+                mediator.saves.add(id(items))
+        # What the body left at the step before, on top of what the code above the loop just set.
+        for name, value in store.get(("carried", step), {}).items():
+            lcls[name] = value
+        before = {name: (value, _size(value), _version(value)) for name, value in lcls.items()}
+        previous = mediator.iteration
+        try:
+            mediator.iteration = 0  # this worker's first visit of each location is this step's
+            yield step
+            mediator.looped = True
+            store[("carried", step + 1)] = _carried(mediator, before)
+            mediator.iteration = 1  # no visit of this worker's: it parks until its step is closed
+            yield step + 1
+        finally:
+            mediator.iteration = previous
+
+
+class _StepItems(list):
+    """A saved list in a looping lifted edit: each request collects its items step by step, and the block holds this step's only, to append to."""
+
+    def _refuse(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError(
+            "a saved list in a lifted edit is collected per request across steps; the block holds only "
+            "this step's items and cannot read the list back"
+        )
+
+    __iter__ = __getitem__ = __len__ = __contains__ = __reversed__ = pop = index = count = sort = reverse = _refuse
+
+
+def _size(value: Any) -> Optional[int]:
+    if isinstance(value, list):
+        return list.__len__(value)
+    return len(value) if isinstance(value, (dict, set)) else None
+
+
+def _version(value: Any) -> Optional[int]:
+    """A plain tensor's count of in-place writes; ``None`` for anything else, and for a tensor that keeps none."""
+    try:
+        return value._version if isinstance(value, torch.Tensor) else None
+    except RuntimeError:
+        return None
+
+
+def _carried(mediator: Any, before: dict) -> dict:
+    """The Python state a loop body left for the next step: name -> value, for the next step's worker to start its loop with.
+
+    A worker runs one step, so what the body rebinds (a counter, a constant
+    moved to the device once) or adds to a container made above the loop is
+    handed on here. That is sound for a value that is the same for every
+    request at this step, which a plain Python value is. One that holds a
+    value per request (a running total of activations, the previous step's
+    row) has no place to be kept and is refused, as is an in-place write to a
+    tensor made outside the block, which every request would share. A saved
+    list is neither: each request collects its own.
+    """
+    carried = {}
+    for name, (old, size, version) in before.items():
+        new = mediator.lcls.get(name)
+        if isinstance(new, _StepItems):
+            continue
+        if new is old and size == _size(new):
+            if version is not None and _version(new) != version:
+                raise TypeError(f"`{name}` is a tensor made outside the block and written in place; a lifted edit does not keep it per request")
+            continue
+        if _lifted(new):
+            raise TypeError(
+                f"`{name}` holds a value per request and is carried from one step to the next, which a lifted edit "
+                "does not keep; collect per-step values in a saved list, or run this edit without lifted=True"
+            )
+        carried[name] = new
+    return carried
 
 
 class LiftedMediator(GroupMediator):
@@ -555,22 +778,14 @@ class LiftedMediator(GroupMediator):
             its first only, as the same block does on one request.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        self._iteration: Optional[int] = None
+    def __init__(self, *args: Any, step: int = 0, **kwargs: Any) -> None:
         self.looped = False
+        self.step = step  # the step of their own generation its requests are at
         self._returning: Optional[Callable] = None
         super().__init__(*args, **kwargs)
         self.batch.masks = []
         self.batch.positions = {}
-
-    @property
-    def iteration(self) -> Optional[int]:
-        return self._iteration
-
-    @iteration.setter
-    def iteration(self, step: Optional[int]) -> None:
-        self._iteration = step
-        self.looped = self.looped or bool(step)  # the loop asked for a step after the first
+        self.batch.dead = {}  # member index -> the error that request alone raised
 
     def switch(self, *args: Any) -> Any:
         if args and self._returning is not None:  # a module call's result
@@ -634,17 +849,22 @@ class LiftedMediator(GroupMediator):
 
     def where(self, condition: Any) -> Iterator[None]:
         """``tracer.where``: run the body once, for the requests ``condition`` holds for."""
-        if not isinstance(condition, Requests):
+        if not isinstance(condition, Lifted):
             if condition:
                 yield
             return
         masks = self.batch.masks
+        if isinstance(condition, Ragged):  # a Python value per request
+            condition = Requests(torch.tensor([bool(part) for part in condition.parts], device=self.batch.token_to_req.device), self.batch)
+        if isinstance(condition, Tokens):
+            raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
         flags = condition.physical.reshape(self.batch.size, -1)
         if flags.shape[1] != 1:
             raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
         flags = flags[:, 0] != 0
-        if masks:
-            flags = flags & masks[-1]
+        alive = _mask(self.batch)
+        if alive is not None:
+            flags = flags & alive
         if not bool(flags.any()):  # the step's one wait for the GPU, whatever the number of requests
             return
         masks.append(flags)

@@ -21,13 +21,17 @@ from nnsight.modeling.vllm.lifted import Requests, Tokens
 STAGGERED = [[("a", 3), ("b", 5)], [("a", 1), ("b", 1), ("d", 4)], [("a", 1), ("b", 1), ("d", 1)], [("b", 1), ("d", 1)]]
 
 
-def run(monkeypatch, source, schedule=None, **lcls):
-    """Run ``schedule`` with ``source`` installed per request, then lifted; return both ``(outputs, saves)``."""
+def run(monkeypatch, source, schedule=None, modes=(False, True), inputs=None, without=(), failing=(), **lcls):
+    """Run ``schedule`` with ``source`` installed per request, then lifted; return both ``(outputs, saves)``.
+
+    Requests in ``without`` do not run the edit. Those in ``failing`` are expected to end with an error,
+    which is returned in place of their saves.
+    """
     schedule = schedule or [PREFILL, *DECODE]
     torch.manual_seed(1)
-    inputs = [torch.randn(sum(n for _, n in spans), D) for spans in schedule]
+    inputs = inputs or [torch.randn(sum(n for _, n in spans), D) for spans in schedule]
     results = []
-    for is_lifted in (False, True):
+    for is_lifted in modes:
         engine = Engine(monkeypatch)
         block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **lcls})
         engine.requests.register("edit", block, {}, lifted=is_lifted)
@@ -36,13 +40,32 @@ def run(monkeypatch, source, schedule=None, **lcls):
             for req_id, _ in spans:
                 if req_id not in seen:
                     seen.append(req_id)
-                    engine.arrive(req_id, edits=["edit"])
-            outputs.append(engine.step(spans, x))
+                    engine.arrive(req_id, edits=[] if req_id in without else ["edit"])
+            outputs.append(engine.step(spans, x.clone()))
         finished = {}
         for req_id in seen:
             finished.update(engine.finish(req_id))
-        results.append((outputs, {rid: registered(request) for rid, request in finished.items()}))
+        saves = {}
+        for rid, request in finished.items():
+            if rid in failing:
+                (taken,) = request.harvested.values()
+                saves[rid] = taken["error"]["type_name"]
+            else:
+                saves[rid] = registered(request)
+        results.append((outputs, saves))
     return results
+
+
+def rows_of(schedule, outputs, rid):
+    """Request ``rid``'s rows of each step's model output."""
+    rows = []
+    for spans, out in zip(schedule, outputs):
+        start = 0
+        for req_id, n in spans:
+            if req_id == rid:
+                rows.append(out[start : start + n])
+            start += n
+    return rows
 
 
 def assert_close(left, right):
@@ -133,6 +156,28 @@ for step in tracer.all():
     last.mul_(0.5)
 """
 
+STEP_STATE = """
+count = 0
+scaled = None
+for step in tracer.all():
+    h = model.decoder_blocks[1].output
+    count += 1
+    if scaled is None:
+        scaled = direction * 2
+    if step >= 1:
+        h[:] += (step + count) * scaled
+"""
+
+TOKEN_POSITIONS = """
+for step in tracer.all():
+    h = model.decoder_blocks[1].output
+    h[1:] += direction                                    # a different number of tokens from each request
+    h[:] -= (h @ direction).unsqueeze(-1) * direction     # a view of the rows
+    for _ in tracer.where(h.shape[0] > 2):
+        h[2] = h[:2].mean(0)
+    h[h > 2] = 2.0
+"""
+
 LOOPED_OPERATION = """
 for step in tracer.all():
     h = model.decoder_blocks[1].output
@@ -144,8 +189,8 @@ for step in tracer.all():
 @torch.no_grad()
 @pytest.mark.parametrize(
     "source",
-    [TOKEN_NORM_STEERING, MEAN_NORM_STEERING, LOGIT_LENS, PREFILL_READOUT, HARVEST, MONITOR, NESTED_WHERE, SELECTION_IS_A_VIEW, LOOPED_OPERATION],
-    ids=["token_norm_steering", "mean_norm_steering", "logit_lens", "prefill_readout", "harvest", "monitor", "nested_where", "selection_is_a_view", "looped_operation"],
+    [TOKEN_NORM_STEERING, MEAN_NORM_STEERING, LOGIT_LENS, PREFILL_READOUT, HARVEST, MONITOR, NESTED_WHERE, SELECTION_IS_A_VIEW, STEP_STATE, TOKEN_POSITIONS, LOOPED_OPERATION],
+    ids=["token_norm_steering", "mean_norm_steering", "logit_lens", "prefill_readout", "harvest", "monitor", "nested_where", "selection_is_a_view", "step_state", "token_positions", "looped_operation"],
 )
 @pytest.mark.parametrize("schedule", [None, STAGGERED], ids=["together", "staggered"])
 def test_a_block_gives_each_request_the_same_lifted_as_alone(monkeypatch, source, schedule):
@@ -191,14 +236,14 @@ def test_the_lifted_block_runs_once_per_step(monkeypatch):
     [
         ("h = model.decoder_blocks[1].output\nif h[-1].sum() > 0:\n    h[:] += 1\n", "tracer.where"),
         ("h = model.decoder_blocks[1].output\nx = float(h[-1].sum())\n", "tracer.where"),
-        ("h = model.decoder_blocks[1].output\nh[:] = h + table\n", "token axis of its own"),
-        ("h = model.decoder_blocks[1].output\nx = h[:3]\n", "different number of tokens"),
+        ("total = 0\nfor step in tracer.all():\n    total = total + model.decoder_blocks[1].output[-1]\n", "carried from one step to the next"),
+        ("xs = nnsight.save(list())\nfor step in tracer.all():\n    xs.append(model.decoder_blocks[1].output[-1])\n    y = torch.stack(xs)\n", "cannot read the list back"),
+        ("for step in tracer.all():\n    table.add_(1.0)\n    h = model.decoder_blocks[1].output\n", "written in place"),
         ("h = model.decoder_blocks[1].output\nx = model.decoder_blocks[2](h[-1])\n", "token-wise modules only"),
         ("h = model.decoder_blocks[1].output\nx = h[-1][:3]\nx += 1\n", "view of a selection"),
-        ("h = model.decoder_blocks[1].output\nx = h.unsqueeze(0)\n", "gives a view"),
         ("for step in tracer.iter[:2]:\n    h = model.decoder_blocks[1].output\n", "tracer.iter ranges"),
     ],
-    ids=["python_if", "python_float", "constant_with_token_axis", "ragged_selection", "module_not_tokenwise", "write_to_a_view_of_a_selection", "view_of_tokens", "step_range"],
+    ids=["python_if", "python_float", "per_request_state_across_steps", "saved_list_read_back", "captured_tensor_written", "module_not_tokenwise", "write_to_a_view_of_a_selection", "step_range"],
 )
 def test_what_has_no_form_for_the_group_raises_for_its_requests(monkeypatch, source, message):
     engine = Engine(monkeypatch)
@@ -212,6 +257,59 @@ def test_what_has_no_form_for_the_group_raises_for_its_requests(monkeypatch, sou
         assert message in taken["error"]["message"], taken["error"]
 
 
+ISOLATION_SOURCES = {
+    "steering": TOKEN_NORM_STEERING,
+    "monitor": MONITOR,
+    "per_request_fallback": LOOPED_OPERATION,
+    "token_positions": TOKEN_POSITIONS,
+    "lens": LOGIT_LENS,
+}
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("source", ISOLATION_SOURCES.values(), ids=ISOLATION_SOURCES.keys())
+def test_one_requests_tokens_do_not_reach_another_requests_results(monkeypatch, source):
+    schedule = [PREFILL, *DECODE]
+    torch.manual_seed(5)
+    lcls = dict(direction=torch.randn(D), probe=torch.randn(D))
+    inputs = [torch.randn(sum(n for _, n in spans), D) for spans in schedule]
+    changed = [x.clone() for x in inputs]
+    changed[0][3:8] += 1.0  # request "b"'s prompt rows
+    ((out, saves),) = run(monkeypatch, source, modes=(True,), inputs=inputs, **lcls)
+    ((out2, saves2),) = run(monkeypatch, source, modes=(True,), inputs=changed, **lcls)
+    for rid in "ac":
+        assert_close(rows_of(schedule, out, rid), rows_of(schedule, out2, rid))
+        assert_close(saves.get(rid, {}), saves2.get(rid, {}))
+    assert not torch.equal(out[0][3:8], out2[0][3:8])
+
+
+@torch.no_grad()
+def test_a_request_the_block_fails_for_fails_alone(monkeypatch):
+    # "c" has two tokens, so its third does not exist; "a" and "b" have one.
+    source = """
+h = model.decoder_blocks[1].output
+h[2] += direction
+x = nnsight.save(h[2].clone())
+"""
+    (ref_out, ref_saves), (out, saves) = run(monkeypatch, source, failing=("c",), direction=torch.randn(D))
+    assert ref_saves["c"] == saves["c"] == "IndexError"
+    for rid in "ab":
+        assert_close(rows_of([PREFILL, *DECODE], ref_out, rid), rows_of([PREFILL, *DECODE], out, rid))
+        assert_close(ref_saves[rid], saves[rid])
+    clean = run(monkeypatch, "pass", modes=(True,))[0][0]
+    assert_close(rows_of([PREFILL], clean, "c"), rows_of([PREFILL], out, "c"))  # nothing was written for it
+
+
+@torch.no_grad()
+def test_a_request_without_the_edit_is_untouched(monkeypatch):
+    direction = torch.randn(D)
+    ((out, _),) = run(monkeypatch, TOKEN_POSITIONS, modes=(True,), without=("b",), direction=direction)
+    ((clean, _),) = run(monkeypatch, "pass", modes=(True,))
+    schedule = [PREFILL, *DECODE]
+    assert_close(rows_of(schedule, clean, "b"), rows_of(schedule, out, "b"))
+    assert not torch.equal(rows_of(schedule, clean, "a")[0], rows_of(schedule, out, "a")[0])
+
+
 def test_the_contract_entries_treat_each_row_alone():
     """Every kind of call the flat path takes, against the same call on each request's own rows."""
     torch.manual_seed(0)
@@ -219,7 +317,7 @@ def test_the_contract_entries_treat_each_row_alone():
 
     spans, total = [(0, 3), (3, 1), (4, 5)], 9
     batch = SimpleNamespace(
-        size=3, spans=spans, masks=[], positions={},
+        size=3, spans=spans, masks=[], positions={}, dead={},
         token_to_req=torch.repeat_interleave(torch.arange(3), torch.tensor([n for _, n in spans])),
     )
     x, y, w = torch.randn(total, D), torch.randn(total, D), torch.randn(D, 4)
