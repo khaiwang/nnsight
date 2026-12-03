@@ -318,7 +318,10 @@ def export_value(value: Any, export: Callable[..., Optional[dict]] = export, **t
     (``leaf``), so a read by name returns them in order. ``export`` is what
     writes each tensor: `export`, or `write` to keep it out of the coalescer.
     """
-    if isinstance(value, torch.Tensor):
+    from .vectorized import Value
+
+    # A vectorized edit's value stands for one request's tensor (see ``vectorized``).
+    if isinstance(value, (torch.Tensor, Value)):
         return export(value, **tags)
     if not isinstance(value, (tuple, list)) or not all(isinstance(item, torch.Tensor) for item in value):
         raise TypeError(
