@@ -23,7 +23,7 @@ import torch
 from greenlet import getcurrent
 from torch.utils._pytree import tree_map
 
-from ...intervention.interleaver import Event, Mediator
+from ...intervention.interleaver import EarlyStopException, Event, Mediator
 from .interleaver import VLLMInterleaver
 from .pp_transport import ERROR, VALUE, Link, RemoteError
 
@@ -110,6 +110,12 @@ class PPInterleaver(VLLMInterleaver):
         if isinstance(module, RemoteShell):
             return module.fetch_parameter(name)
         return super().parameter(envoy, name)
+
+    def call_inputs(self, args: tuple, kwargs: dict) -> Any:
+        """A module another stage holds, passed to a call, runs as its meta copy on the owner's state (see `held_inputs`)."""
+        from .pp_envoys import held_inputs
+
+        return held_inputs(args, kwargs)
 
     def export(self, envoy: Any, select: Optional[Callable[[Any], Any]] = None) -> dict:
         """``Envoy.export``: the stage that holds the module writes its output; no stage sends it.
@@ -361,23 +367,71 @@ class PPInterleaver(VLLMInterleaver):
             mediator.exception = exception
             mediator.pending = None
 
+    def settle(self, mediators: list) -> Optional[EarlyStopException]:
+        """Run coalesced module calls and chase any remote requests they expose.
+
+        On a pipeline stage, a worker resumed from a coalesced call may next
+        ask for another stage's module (already in the inbox, or a remote write
+        to absorb), and answering that may park it on another coalesced call.
+        """
+        stopped = None
+        if self.coalescer is None:
+            return stopped
+        while calls := [
+            (mediator, pending.value)
+            for mediator in mediators
+            if (pending := mediator.pending) is not None and pending.event is Event.CALL
+        ]:
+            outcomes = self.coalescer.run(calls)
+            for mediator, _ in calls:
+                mediator.pending = None
+            for mediator, outcome in outcomes:
+                try:
+                    if outcome.error is None:
+                        mediator.pending = mediator.switch(outcome.value)
+                    else:
+                        mediator.pending = mediator.throw(outcome.error)
+                except Exception as exception:
+                    stopped = self._failed(mediator, exception) or stopped
+            for mediator, _ in calls:
+                try:
+                    self.chase(mediator)
+                except Exception as exception:
+                    stopped = self._failed(mediator, exception) or stopped
+            self._reindex_parked()
+        return stopped
+
     def serve(self, mediators: Iterable[Mediator]) -> None:
         """Resume workers parked on other stages' values that have arrived.
 
         Called at the start of a step for the workers of the requests it runs.
+        Runs with ``interleaving`` set so module calls made after receiving a
+        remote value park and coalesce together in `settle` rather than running
+        one worker at a time.
         """
-        for mediator in mediators:
-            if not mediator.alive or (pending := mediator.pending) is None or pending.provider is None:
-                continue
-            owner = self.owner(pending.provider)
-            if owner is None:
-                if self._take_shared(mediator):
-                    self.chase(mediator)
-                continue
-            if pending.event is not Event.VALUE or not self._produced(mediator, owner):
-                continue
-            self._take(mediator, owner)
-            self.chase(mediator)
+        workers = list(mediators)
+        if not workers:
+            return
+        was = self.interleaving
+        self.interleaving = True
+        try:
+            for mediator in workers:
+                if not mediator.alive or (pending := mediator.pending) is None or pending.provider is None:
+                    continue
+                owner = self.owner(pending.provider)
+                if owner is None:
+                    if self._take_shared(mediator):
+                        self.chase(mediator)
+                    continue
+                if pending.event is not Event.VALUE or not self._produced(mediator, owner):
+                    continue
+                self._take(mediator, owner)
+                self.chase(mediator)
+            stopped = self.settle(workers)
+            if stopped is not None:
+                raise stopped
+        finally:
+            self.interleaving = was
 
     def enrol(self, mediator: Mediator, req: str, ordinal: int) -> None:
         """A new request's worker: which request it rides and which of its workers it is.

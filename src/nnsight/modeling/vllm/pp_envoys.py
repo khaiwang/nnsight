@@ -20,9 +20,11 @@ worker holds.
 
 from __future__ import annotations
 
-from typing import Any, Callable, NoReturn, Optional
+from contextlib import ExitStack, contextmanager
+from typing import Any, Callable, Iterator, NoReturn, Optional
 
 import torch
+from torch.nn.utils.stateless import _reparametrize_module
 from torch.utils._pytree import tree_map
 from vllm.model_executor.models.utils import PPMissingLayer
 
@@ -141,6 +143,38 @@ class RemoteShell(PPMissingLayer):
         if meta is not None and (name in meta._parameters or name in meta._buffers):
             self._remote(f"its attribute .{name}", f"param({name!r}) pulls it from the owner")
         return super().__getattr__(name)
+
+
+@contextmanager
+def held_inputs(args: tuple, kwargs: dict) -> Iterator[tuple[tuple, dict]]:
+    """``(args, kwargs)`` with each shell among them (bare or under its envoy)
+    replaced by its meta copy carrying the owner's state, for the call.
+
+    A module that takes another as an input reads more than its forward: a
+    logits processor reads the head's ``quant_method`` and passes the head
+    itself to it. The shell has neither; the meta copy has both, and its
+    parameters and buffers stand in with the owner's state (the head's is
+    kept from load) until the call returns, then are put back as they were.
+    """
+    from ...intervention.envoy import Envoy
+
+    with ExitStack() as stack:
+        held: dict[int, torch.nn.Module] = {}
+
+        def hold(value: Any) -> Any:
+            shell = value._module if isinstance(value, Envoy) else value
+            if not isinstance(shell, RemoteShell):
+                return value
+            if id(shell) not in held:
+                meta = shell.__dict__.get("_pp_meta")
+                if meta is None or shell._pp_link is None:
+                    shell._remote("passing it to a call")
+                state = shell._fetch(f"{shell._pp_path}{STATE_MARK}")
+                stack.enter_context(_reparametrize_module(meta, state))
+                held[id(shell)] = meta
+            return held[id(shell)]
+
+        yield tree_map(hold, (args, kwargs))
 
 
 def install_shells(
