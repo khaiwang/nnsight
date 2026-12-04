@@ -57,24 +57,6 @@ class VLLMTracer(InterleavingTracer):
             raise ValueError("tracer.batch exists inside a model.edit(batched=True) block only")
         return mediator.batch
 
-    @property
-    def iter(self) -> Any:
-        """As [`InterleavingTracer.iter`][nnsight.intervention.tracer.InterleavingTracer.iter]; a vectorized edit loops over every step or none."""
-        from .vectorized import EverySteps, VectorMediator
-
-        return EverySteps() if isinstance(Mediator.running(), VectorMediator) else super().iter
-
-    def cache(self, *args: Any, **kwargs: Any) -> Any:
-        """As [`InterleavingTracer.cache`][nnsight.intervention.tracer.InterleavingTracer.cache]; a vectorized edit has none, since a cache holds the tensors of all its requests as one."""
-        from .vectorized import NotVectorizable, VectorMediator
-
-        if isinstance(Mediator.running(), VectorMediator):
-            raise NotVectorizable(
-                "tracer.cache() keeps whole module values, which a vectorized edit holds for all its requests as one; "
-                "save the values it needs (`.save()`), or run this edit without vectorized=True, once per request."
-            )
-        return super().cache(*args, **kwargs)
-
     def prepare(self, code: CodeType) -> tuple:
         """Build the trace's workers and combined call input, without running the model.
 

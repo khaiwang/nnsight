@@ -158,7 +158,12 @@ REFUSED = {
     "read_above_the_loop": (H + "for step in tracer.all():\n    late = model.decoder_blocks[3].output\n    late[:] += h[-1]\n", "above the step loop"),
     "step_range": ("for step in tracer.iter[:2]:\n    h = model.decoder_blocks[1].output\n", "A range of steps"),
     "write_to_a_view_of_a_selection": (loop("x = h[-1][:3]\nx += 1"), "view of a selection"),
-    "cache": ("c = tracer.cache()\n" + loop("h[:] += 1"), "tracer.cache() keeps whole module values"),
+    # The tracer a block holds has the step loop only; every other entry point of nnsight is refused by default.
+    "cache": ("c = tracer.cache()\n" + loop("h[:] += 1"), "`tracer.cache`"),
+    "group_object": (loop("b = tracer.batch"), "`tracer.batch`"),
+    "stop": (loop("h[:] += 1\ntracer.stop()"), "`tracer.stop`"),
+    "model_level_loop": ("for step in model.all():\n    h = model.decoder_blocks[1].output\n    h[:] += 1\n", "A step loop other than"),
+    "with_form_of_the_loop": ("with tracer.all():\n    h = model.decoder_blocks[1].output\n", "The `with tracer.all():` form"),
     "replace_with_a_per_request_value": (loop("model.decoder_blocks[1].output = h[-1]"), "one entry per request"),
 }
 
@@ -251,7 +256,7 @@ def test_every_call_the_flat_rows_take_is_the_call_on_each_requests_own_rows():
             return len(a) == len(b) and all(same(p, q) for p, q in zip(a, b))
         return type(a) is type(b) and bool(a == b)
 
-    accepted, wrong = 0, []
+    accepted, wrong, taken = 0, [], set()
     for lengths in ([3, 1, 5, 3], [1, 1, 1, 1], [2, 1, 4, 1], [3, 3, 3, 3]):  # mixed; all one token; as many rows as the width; equal
         spans = [(sum(lengths[:i]), n) for i, n in enumerate(lengths)]
         total = sum(lengths)
@@ -287,11 +292,15 @@ def test_every_call_the_flat_rows_take_is_the_call_on_each_requests_own_rows():
                 wrong.append((name, args, kw, lengths, "accepted a call that raises on a request's own rows"))
                 continue
             accepted += 1
+            taken.add(name)
             parts = split(got, group) if isinstance(got, (vectorized_module.Value, list, tuple)) else [got] * 4
             if not all(same(a, b) for a, b in zip(parts, alone)):
                 wrong.append((name, args, kw, lengths, "differs from the call on a request's own rows"))
     assert not wrong, wrong[:10]
     assert accepted > 1500  # the check ran on a real share of the calls
+    # The Tensor methods a block may call on a request's tokens, written down: a
+    # PyTorch release that changes what `apply` infers from its tags fails here.
+    assert sorted(taken) == ACCEPTED_ON_TOKENS, sorted(taken)
 
 
 @torch.no_grad()
@@ -322,3 +331,53 @@ def test_requests_running_several_edits_share_each_edits_one_worker(monkeypatch)
     assert_close(ref_out, out)
     assert_close(ref_saves, saves)
     assert max(groups) == 2  # one worker for each edit
+
+
+# Every place in nnsight that acts for the running block, file -> how many, and what a vectorized block gets there.
+ENTRY_POINTS = {
+    "intervention/eproperty.py": 1,  # a module's value read or replaced: a request the worker converts (`_lower`, `_lift`)
+    "intervention/sites.py": 1,  # the same, for a site inside a module
+    "intervention/envoy.py": 1,  # a module call: a request the worker converts (`_call`)
+    "intervention/iterator.py": 2,  # an ordinary step loop: refused by the worker's `iteration`
+    "intervention/tracer.py": 1,  # tracer.cache: not on `BlockTracer`
+    "intervention/barrier.py": 1,  # tracer.barrier: not on `BlockTracer`
+    "modeling/vllm/tracer.py": 1,  # tracer.batch: not on `BlockTracer`
+    "modeling/vllm/batched.py": 1,  # tracer.batch.export: behind tracer.batch
+    "modeling/vllm/store.py": 1,  # export: one write for the group (`exported`)
+    "modeling/vllm/pp_interleaver.py": 1,  # Envoy.export on a pipeline stage: per-token values only
+    "modeling/vllm/pp_envoys.py": 1,  # a parameter fetched from another stage: a constant
+}
+
+
+def test_every_place_nnsight_acts_for_the_running_block_has_a_decision():
+    """A new entry point fails here until someone decides what a vectorized block gets there."""
+    import pathlib
+    import re
+
+    import nnsight as package
+
+    root = pathlib.Path(package.__file__).parent
+    asks = re.compile(r"Mediator\.current\(|Mediator\.running\(\)|getcurrent\(\)\.mediator\(\)")
+    found = {}
+    for path in root.rglob("*.py"):
+        name = path.relative_to(root).as_posix()
+        if name in ("modeling/vllm/vectorized.py", "intervention/interleaver.py"):  # the worker itself, and the definitions
+            continue
+        count = sum(1 for line in path.read_text().splitlines() if asks.search(line) and not line.lstrip().startswith("#"))
+        if count:
+            found[name] = count
+    assert found == ENTRY_POINTS
+
+
+ACCEPTED_ON_TOKENS = [
+    'abs', 'acos', 'acosh', 'add', 'all', 'amax', 'amin', 'aminmax', 'angle', 'any', 'argmax', 'argmin', 'asin', 'asinh', 'atan', 'atan2', 'atanh',
+    'bfloat16', 'bool', 'ceil', 'clamp', 'clamp_max', 'clamp_min', 'clip', 'clone', 'conj', 'conj_physical', 'contiguous', 'copysign', 'cos', 'cosh',
+    'count_nonzero', 'cpu', 'deg2rad', 'dequantize', 'detach', 'digamma', 'div', 'double', 'eq', 'erf', 'erfc', 'erfinv', 'exp', 'exp2', 'expm1',
+    'flatten', 'float', 'float_power', 'floor', 'fmax', 'fmin', 'fmod', 'frac', 'frexp', 'ge', 'gt', 'half', 'hardshrink', 'heaviside', 'hypot', 'i0',
+    'igamma', 'igammac', 'index', 'int', 'isfinite', 'isinf', 'isnan', 'isneginf', 'isposinf', 'ldexp', 'le', 'lgamma', 'log', 'log10', 'log1p',
+    'log2', 'log_softmax', 'logaddexp', 'logaddexp2', 'logical_and', 'logical_not', 'logical_or', 'logical_xor', 'logit', 'logsumexp', 'long', 'lt',
+    'matmul', 'max', 'maximum', 'mean', 'min', 'minimum', 'module_load', 'mul', 'mvlgamma', 'nan_to_num', 'nansum', 'narrow', 'ne', 'neg',
+    'nextafter', 'norm', 'permute', 'polygamma', 'positive', 'pow', 'prod', 'rad2deg', 'reciprocal', 'relu', 'remainder', 'reshape', 'resolve_conj',
+    'resolve_neg', 'round', 'rsqrt', 'select', 'sgn', 'sigmoid', 'sign', 'signbit', 'sin', 'sinc', 'sinh', 'softmax', 'sqrt', 'square', 'squeeze',
+    'std', 'sub', 'sum', 'tan', 'tanh', 'to', 'true_divide', 'trunc', 'unfold', 'unsqueeze', 'var', 'view', 'xlogy',
+]

@@ -65,6 +65,7 @@ from torch import vmap
 
 from ...intervention.interleaver import Call, Event, Pending
 from ...intervention.iterator import Iterations
+from ...tracing.tracer import Tracer
 from ...tracing.tracer import save as mark_saved
 from .batched import GroupMediator
 
@@ -636,10 +637,32 @@ class EverySteps(Iterations):
             yield Requests(torch.tensor(mediator.steps, device=mediator.batch.token_to_req.device), mediator.batch)
             mediator.looped = True
             _stateless(mediator, before)
-            mediator.iteration = 1  # no visit of this worker's: it parks until its step is closed
+            mediator._iteration = 1  # no visit of this worker's: it parks until its step is closed
             yield None
         finally:
-            mediator.iteration = previous
+            mediator._iteration = previous
+
+    def __enter__(self) -> Any:
+        raise _refused("The `with tracer.all():` form of the step loop (write `for step in tracer.all():`)")
+
+
+class BlockTracer:
+    """The tracer a vectorized block holds: the step loop, and nothing else.
+
+    A tracer's other methods (``cache``, ``batch``, ``stop``, ``barrier``,
+    ``invoke``, ``result``, and any added later) act on the worker, which here
+    is every request's at once. They are refused by not being here.
+    """
+
+    iter = property(lambda self: EverySteps())
+
+    def all(self) -> EverySteps:
+        return EverySteps()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise _refused(f"`tracer.{name}` (a vectorized edit's tracer gives the step loop only: `for step in tracer.all():`)")
 
 
 class _StepItems(list):
@@ -683,6 +706,11 @@ def _stateless(mediator: Any, before: dict) -> None:
             raise _refused(f"Writing in place to `{name}`, a tensor made outside the block")
 
 
+#: What a vectorized block may ask of the model: read a module's value, replace
+#: it, skip the module, call a module. Anything else is refused (`VectorMediator._lower`).
+_REQUESTS = frozenset({Event.VALUE, Event.SWAP, Event.SKIP, Event.CALL})
+
+
 class VectorMediator(GroupMediator):
     """The one worker of a vectorized edit for one step (see the module docstring).
 
@@ -704,6 +732,25 @@ class VectorMediator(GroupMediator):
         self.reads = 0
         self._returning: Optional[Callable] = None
         super().__init__(*args, **kwargs)
+        # The block's tracer acts on its worker, which here is every request's
+        # at once: it is handed one that has the step loop only.
+        for name, value in self.lcls.items():
+            if isinstance(value, Tracer):
+                self.lcls[name] = BlockTracer()
+
+    @property
+    def iteration(self) -> Optional[int]:
+        return self._iteration
+
+    @iteration.setter
+    def iteration(self, value: Optional[int]) -> None:
+        # The base worker and `EverySteps` set "this step's first visit" (0)
+        # and "any visit" (None). A later step is what an ordinary step loop
+        # sets (`model.all()`, `with tracer.iter[...]:`), which would run the
+        # body for steps this worker does not live to see.
+        if value not in (0, None):
+            raise _refused("A step loop other than `for step in tracer.all():`")
+        self._iteration = value
 
     def switch(self, *args: Any) -> Any:
         if args and self._returning is not None:  # a module call's result
@@ -736,8 +783,18 @@ class VectorMediator(GroupMediator):
         return _wrap(value, self.batch, rows, kind)
 
     def _lower(self, pending: Any) -> Any:
-        """What the block parked on, with the values in it as the model takes them."""
-        if not isinstance(pending, Pending) or not _values(pending.value):
+        """What the block parked on, with the values in it as the model takes them.
+
+        The one place a block's request reaches the model. A request of a kind
+        not listed in `_REQUESTS` is refused, whatever asked for it.
+        """
+        if not isinstance(pending, Pending):
+            return pending
+        if pending.event not in _REQUESTS:
+            return self.throw(_refused(f"A {pending.event.value.lower()} request"))
+        if self.caches:
+            return self.throw(_refused("tracer.cache() (it keeps whole module values, which here are every request's as one)"))
+        if not _values(pending.value):
             return pending
         try:
             if pending.event is Event.CALL:
