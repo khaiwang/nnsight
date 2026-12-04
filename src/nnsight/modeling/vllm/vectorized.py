@@ -98,6 +98,13 @@ _ALONG = {"softmax", "log_softmax"}
 
 
 @functools.cache
+def _tokenwise() -> Callable[[Call], bool]:
+    from .coalesce import tokenwise
+
+    return tokenwise()
+
+
+@functools.cache
 def _tagged(tag: torch.Tag) -> frozenset:
     """The operator names PyTorch tags with ``tag`` on any overload."""
     aten = torch.ops.aten
@@ -726,6 +733,8 @@ class VectorMediator(GroupMediator):
         reads: How many values the model has served it.
     """
 
+    intercepts_calls: bool = True
+
     def __init__(self, *args: Any, steps: list, **kwargs: Any) -> None:
         self.looped = False
         self.steps = steps
@@ -776,11 +785,22 @@ class VectorMediator(GroupMediator):
         per-request form the block could hold, and handing it over whole would
         let the block compute across requests.
         """
-        kind, rows = (Requests, self.batch.size) if self.batch_group is self.rows else (Tokens, len(self.batch.token_to_req))
+        sampled = self.batch_group is self.rows
+        rows = self.batch.size if sampled else len(self.batch.token_to_req)
         for tensor in _tensors(value):
             if tensor.dim() == 0 or tensor.shape[0] != rows:
-                raise _refused(f"Reading a module value of shape {tuple(tensor.shape)}, which does not have one row per token")
-        return _wrap(value, self.batch, rows, kind)
+                what = "request" if sampled else "token"
+                raise _refused(f"Reading a module value of shape {tuple(tensor.shape)}, which does not have one row per {what}")
+        if sampled:
+            # Sampled values (`model.logits` `[nrows, vocab]`, `model.samples`
+            # `[nrows]`) give a per-request worker `[1, ...]` via
+            # `batch_group = [row, 1]`. Preserve that leading 1 as dim 1 via a
+            # zero-copy view so `logits[-1:]` and in-place edits match exactly.
+            return _map(
+                _wrap(value, self.batch, rows, Requests),
+                lambda item: Requests(item.physical.unsqueeze(1), self.batch),
+            )
+        return _wrap(value, self.batch, rows, Tokens)
 
     def _lower(self, pending: Any) -> Any:
         """What the block parked on, with the values in it as the model takes them.
@@ -803,8 +823,11 @@ class VectorMediator(GroupMediator):
         except Exception as error:
             return self.throw(error)
 
-    @staticmethod
-    def _whole(value: Value) -> torch.Tensor:
+    def _whole(self, value: Value) -> torch.Tensor:
+        if self.batch_group is self.rows:
+            if not isinstance(value, Requests) or value.ndim == 0 or value.shape[0] != 1:
+                raise _refused("Replacing a sampled module's value requires one row per request (shape `[1, ...]`)")
+            return value.physical.squeeze(1)
         if not isinstance(value, Tokens):
             raise _refused("Replacing a module's value with a value that has one entry per request (it takes one per token)")
         return value.physical
@@ -818,7 +841,11 @@ class VectorMediator(GroupMediator):
         """
         found, batch = _values((call.args, call.kwargs)), self.batch
         coalescer = self.interleaver.coalescer
-        if coalescer is None or not coalescer.shares(call) or coalescer.spans(call):
+        if coalescer is not None:
+            allowed = coalescer.shares(call) and not coalescer.spans(call)
+        else:
+            allowed = _tokenwise()(call)
+        if not allowed:
             raise _refused(f"A call of {call.envoy.path}, which is not declared token-wise")
         if all(isinstance(value, Tokens) for value in found):
             self._returning = lambda out: _wrap(out, batch, len(batch.token_to_req), Tokens)

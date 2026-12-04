@@ -501,18 +501,24 @@ class VLLM(Remotable):
 
     def _load_async(self, repo_id: str, **kwargs: Any) -> Any:
         from vllm.engine.arg_utils import AsyncEngineArgs
+        from vllm.usage.usage_lib import UsageContext
         from vllm.v1.engine.async_llm import AsyncLLM
 
         # AsyncLLM runs its own output-handler loop rather than a synchronous
         # step(), so saves are collected by the streaming backend instead (see
         # nnsight.modeling.vllm.async_backend), and no engine subclass is needed.
+        # Match sync vllm.LLM's UsageContext.LLM_CLASS scheduler defaults
+        # (max_num_seqs / max_num_batched_tokens) instead of ENGINE_CONTEXT's
+        # smaller defaults.
         engine_args = AsyncEngineArgs(
             model=repo_id,
             worker_cls=self._WORKER_CLS,
             enforce_eager=not self.taps,
             **kwargs,
         )
-        return AsyncLLM.from_engine_args(engine_args)
+        return AsyncLLM.from_engine_args(
+            engine_args, usage_context=UsageContext.LLM_CLASS
+        )
 
     def _batch_size(self, *inputs: Any, **kwargs: Any) -> int:
         """Number of batch rows an invoke contributes — one request, so one row.

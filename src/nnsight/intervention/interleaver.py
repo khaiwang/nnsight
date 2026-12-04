@@ -205,6 +205,10 @@ class Mediator:
             every location the run reaches, after interventions have had it.
     """
 
+    #: Whether module calls from this worker always route through ``Event.CALL``
+    #: (even without a coalescer, e.g. a vectorized worker that unwraps values).
+    intercepts_calls: bool = False
+
     def __init__(
         self,
         code: Any,
@@ -1120,14 +1124,22 @@ class Interleaver:
         Does nothing on a run with no coalescer, where no worker parks on a call.
         """
         stopped = None
-        if self.coalescer is None:
-            return stopped
         while calls := [
             (mediator, pending.value)
             for mediator in mediators
             if (pending := mediator.pending) is not None and pending.event is Event.CALL
         ]:
-            outcomes = self.coalescer.run(calls)
+            if self.coalescer is not None:
+                outcomes = self.coalescer.run(calls)
+            else:
+                from types import SimpleNamespace
+
+                outcomes = []
+                for mediator, call in calls:
+                    try:
+                        outcomes.append((mediator, SimpleNamespace(value=call.envoy._run(*call.args, **call.kwargs), error=None)))
+                    except Exception as error:
+                        outcomes.append((mediator, SimpleNamespace(value=None, error=error)))
             # No caller is parked on its call from here on: a module that one
             # resumed worker runs can visit a location another is yet to be
             # resumed at, and must not find that worker's finished call there.

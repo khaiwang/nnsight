@@ -349,6 +349,165 @@ ENTRY_POINTS = {
 }
 
 
+@pytest.mark.parametrize("without", [(), ("b",)])
+def test_sampled_logits_and_samples_match_per_request(monkeypatch, without):
+    """After `Requests.unflatten`, `model.logits` `[1, vocab]` and `model.samples` `[1]` match per-request."""
+    from torch import nn
+
+    class SampledNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(0)
+            self.decoder_blocks = nn.ModuleList([nn.Linear(D, D) for _ in range(2)])
+            self.logits = nn.Identity()
+            self.samples = nn.Identity()
+
+        def forward(self, x):
+            for block in self.decoder_blocks:
+                x = torch.tanh(block(x))
+            return x
+
+    def run_sampled(source):
+        torch.manual_seed(7)
+        inputs = [torch.randn(sum(n for _, n in spans), D) for spans in TOGETHER]
+        results = []
+        for is_vectorized in (False, True):
+            engine = Engine(monkeypatch)
+            engine.interleaver.shared = False
+            engine.model = nnsight.NNsight(SampledNet(), interleaver=engine.interleaver)
+            engine.interleaver.shared = True
+            block = Mediator(
+                compile(source, "<edit>", "exec"),
+                {"torch": torch, "nnsight": nnsight},
+                {"model": engine.model, "tracer": engine.tracer},
+            )
+            engine.requests.register("edit", block, {}, vectorized=is_vectorized)
+            seen, logit_outs, sample_outs = [], [], []
+            for spans, x in zip(TOGETHER, inputs):
+                for req_id, _ in spans:
+                    if req_id not in seen:
+                        seen.append(req_id)
+                        engine.arrive(req_id, edits=[] if req_id in without else ["edit"])
+                engine.interleaver.mediators = []
+                with engine.interleaver:
+                    engine.requests.scope(engine.model, spans)
+                    hidden = engine.model._module(x.clone())
+                    ends = []
+                    pos = 0
+                    for _, n in spans:
+                        ends.append(pos + n - 1)
+                        pos += n
+                    engine.requests.unflatten(engine.model)
+                    logits_in = hidden[ends]  # [nrows, D]
+                    logits_out = engine.model._module.logits(logits_in)
+                    samples_out = engine.model._module.samples(logits_out.argmax(-1))
+                logit_outs.append(logits_out)
+                sample_outs.append(samples_out)
+            finished = {}
+            for req_id in seen:
+                finished.update(engine.finish(req_id))
+            results.append((logit_outs, sample_outs, {rid: registered(req) for rid, req in finished.items()}))
+        return results
+
+    # 1. Read + slice `[-1:]` + `[0]` + `samples` (matches cells_opt.py check=True pattern)
+    read_src = (
+        "last_l = nnsight.save(list())\n"
+        "row0_l = nnsight.save(list())\n"
+        "full_l = nnsight.save(list())\n"
+        "samps = nnsight.save(list())\n"
+        "for _ in tracer.all():\n"
+        "    lg = model.logits.output\n"
+        "    last_l.append(lg[-1:].clone())\n"
+        "    row0_l.append(lg[0].clone())\n"
+        "    full_l.append(lg.clone())\n"
+        "    samps.append(model.samples.output.clone())\n"
+    )
+    (ref_lg, ref_sp, ref_s), (vec_lg, vec_sp, vec_s) = run_sampled(read_src)
+    assert_close(ref_lg, vec_lg)
+    assert_close(ref_sp, vec_sp)
+    assert_close(ref_s, vec_s)
+    for rid in ("a", "c"):
+        assert vec_s[rid]["last_l"][0].shape == (1, D)
+        assert vec_s[rid]["row0_l"][0].shape == (D,)
+        assert vec_s[rid]["full_l"][0].shape == (1, D)
+        assert vec_s[rid]["samps"][0].shape == (1,)
+
+    # 2. In-place edit on `model.logits.output`
+    inplace_src = "for _ in tracer.all():\n    model.logits.output[:] += 0.25\n"
+    (ref_lg, ref_sp, _), (vec_lg, vec_sp, _) = run_sampled(inplace_src)
+    assert_close(ref_lg, vec_lg)
+    assert_close(ref_sp, vec_sp)
+
+    # 3. Replacement (`Event.SWAP`) on `model.logits.output`
+    swap_src = "for _ in tracer.all():\n    model.logits.output = model.logits.output * 2.0 + 0.1\n"
+    (ref_lg, ref_sp, _), (vec_lg, vec_sp, _) = run_sampled(swap_src)
+    assert_close(ref_lg, vec_lg)
+    assert_close(ref_sp, vec_sp)
+
+
+def test_module_call_without_coalescer(monkeypatch):
+    """`NNSIGHT_VLLM_COALESCE=0` (`coalescer=None`) still allows token-wise calls in a vectorized edit."""
+    source = loop("h[:] = model.decoder_blocks[0].mix(h)")
+    torch.manual_seed(3)
+    inputs = [torch.randn(sum(n for _, n in spans), D) for spans in TOGETHER]
+    results = []
+    for is_vectorized in (False, True):
+        engine = Engine(monkeypatch)
+        engine.interleaver.coalescer = None
+        block = Mediator(
+            compile(source, "<edit>", "exec"),
+            {"torch": torch, "nnsight": nnsight},
+            {"model": engine.model, "tracer": engine.tracer},
+        )
+        engine.requests.register("edit", block, {}, vectorized=is_vectorized)
+        for rid in "abc":
+            engine.arrive(rid, edits=["edit"])
+        outs = [engine.step(spans, x.clone()) for spans, x in zip(TOGETHER, inputs)]
+        finished = engine.finish("a", "b", "c")
+        results.append((outs, {rid: registered(req) for rid, req in finished.items()}))
+    (ref_out, ref_saves), (vec_out, vec_saves) = results
+    assert_close(ref_out, vec_out)
+    assert_close(ref_saves, vec_saves)
+
+    # Non-token-wise module is still refused when coalescer is None.
+    engine = Engine(monkeypatch)
+    engine.interleaver.coalescer = None
+    bad_source = loop("h[:] = model.decoder_blocks[0](h)")
+    block = Mediator(
+        compile(bad_source, "<edit>", "exec"),
+        {"torch": torch, "nnsight": nnsight},
+        {"model": engine.model, "tracer": engine.tracer},
+    )
+    engine.requests.register("edit", block, {}, vectorized=True)
+    for rid in "abc":
+        engine.arrive(rid, edits=["edit"])
+    engine.step(PREFILL, inputs[0].clone())
+    req_a = engine.requests.requests["a"]
+    engine.finish("a", "b", "c")
+    errs = [taken["error"]["message"] for taken in req_a.harvested.values() if taken["error"] is not None]
+    assert errs and "not declared token-wise" in errs[0]
+
+
+def test_load_async_uses_llm_class_usage_context(monkeypatch):
+    """`VLLM._load_async` matches `vllm.LLM` by passing `UsageContext.LLM_CLASS`."""
+    import vllm.v1.engine.async_llm as async_llm_mod
+    from vllm.usage.usage_lib import UsageContext
+    from nnsight.modeling.vllm.vllm import VLLM
+
+    captured = {}
+
+    def fake_from_engine_args(engine_args, **kwargs):
+        captured["engine_args"] = engine_args
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(async_llm_mod.AsyncLLM, "from_engine_args", staticmethod(fake_from_engine_args))
+    stub = object.__new__(VLLM)
+    stub.taps = ()
+    stub._load_async("dummy-model", gpu_memory_utilization=0.85)
+    assert captured["kwargs"].get("usage_context") is UsageContext.LLM_CLASS
+
+
 def test_every_place_nnsight_acts_for_the_running_block_has_a_decision():
     """A new entry point fails here until someone decides what a vectorized block gets there."""
     import pathlib
