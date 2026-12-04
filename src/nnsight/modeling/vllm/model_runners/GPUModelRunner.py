@@ -58,6 +58,31 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
+def _has_cuda_tensor(value: Any) -> bool:
+    """Whether ``value`` recursively contains any non-CPU torch.Tensor."""
+    stack = [value]
+    seen: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, torch.Tensor):
+            if item.device.type != "cpu":
+                return True
+            continue
+        if isinstance(item, (str, bytes, int, float, bool, type(None))):
+            continue
+        ident = id(item)
+        if ident in seen:
+            continue
+        seen.add(ident)
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+        elif hasattr(item, "__dict__"):
+            stack.extend(vars(item).values())
+    return False
+
+
 class Request:
     """What this engine carries for one of its requests.
 
@@ -1231,13 +1256,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
             entry["saves"], entry["registered"] = primary["saves"], primary["registered"]
 
         # Saves may still be device work in flight; they are about to be copied out.
-        # With none, the wait would only stall the engine loop behind the step
-        # async scheduling already has in flight.
-        if any(
-            sequence["saves"] or sequence["registered"]
-            for entry in collected.values()
-            for sequence in entry["sequences"].values()
-        ):
+        # With no CUDA tensors in the collected payload (empty saves or values
+        # already copied to CPU), syncing here would only stall the engine loop
+        # behind the step async scheduling already has in flight.
+        if _has_cuda_tensor(collected):
             torch.cuda.synchronize()
 
         # Tensors leave as byte strings, each owning only its own elements, which

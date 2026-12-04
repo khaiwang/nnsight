@@ -64,6 +64,7 @@ class AsyncVLLMBackend(Backend):
         self.model = model
         self._generator: Any = None
         self._request_id: str | None = None
+        self._needs_result: bool = True
 
     def __call__(self, tracer: Any) -> None:
         """Build and submit the request; keep the engine's output stream.
@@ -79,6 +80,9 @@ class AsyncVLLMBackend(Backend):
         try:
             # Build the workers and combined input without running a forward — the
             # engine runs it — then serialize the workers onto the request.
+            self._needs_result = (
+                not isinstance(tracer.info.code, str) or "result" in tracer.info.code
+            )
             _, call_args, forward_kwargs = tracer.prepare(tracer.info.code)
             prompts, params, lora_requests = call_args
             if len(prompts) != 1:
@@ -158,8 +162,10 @@ class AsyncVLLMBackend(Backend):
 
         from .engines.engine import acollect, attach
 
-        result = copy.copy(output)
-        result.outputs = [completions[index] for index in sorted(completions)]
+        result = None
+        if self._needs_result:
+            result = copy.copy(output)
+            result.outputs = [completions[index] for index in sorted(completions)]
         entry = await acollect(
             self.model.vllm_entrypoint, self._request_id, result
         )

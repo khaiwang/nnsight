@@ -1089,10 +1089,28 @@ class VLLM(Remotable):
             ):
                 pass
             # With no edit installed these requests carry no block, so there is
-            # nothing to collect.
+            # nothing to collect. Similarly, when every edit bound to this
+            # request is a verified straight-line vectorized edit that produces
+            # no saves, the worker retires it directly off `finished_req_ids`
+            # without an extra `collective_rpc` barrier.
             if output is None or not self._installed_edits:
                 return output
-            entry = await acollect(engine, request_id, output)
+            extra = getattr(bound, "extra_args", None) or {}
+            wanted = extra.get("nnsight_edits")
+            installed_names = {edit.name for edit in self._installed_edits if edit.name is not None}
+            unknown_edit = wanted is not None and any(name not in installed_names for name in wanted)
+            bound_ids = set(extra.get("nnsight_registrations") or ())
+            active_edits = [edit for edit in self._installed_edits if edit.id in bound_ids]
+            if not unknown_edit and (
+                not active_edits
+                or all(
+                    edit.vectorized and edit.checked and not edit.produces_saves
+                    for edit in active_edits
+                )
+            ):
+                output.saves = {}
+                return output
+            entry = await acollect(engine, request_id)
             if entry is not None:
                 attach(output, entry)
             return output

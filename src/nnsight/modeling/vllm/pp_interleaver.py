@@ -24,6 +24,7 @@ from greenlet import getcurrent
 from torch.utils._pytree import tree_map
 
 from ...intervention.interleaver import EarlyStopException, Event, Mediator
+from .batched import GroupMediator
 from .interleaver import VLLMInterleaver
 from .pp_transport import ERROR, VALUE, Link, RemoteError
 
@@ -315,6 +316,12 @@ class PPInterleaver(VLLMInterleaver):
         the step, before this stage's next one, and `arrived` counts them.
         """
         step = self._step(mediator)
+        # A group worker (batched or vectorized edit) runs a single engine step
+        # (`step == 0`) and is closed before the next step. A looping vectorized
+        # edit parks on its first read at `iteration == 1` to wait for close; no
+        # stage ever produces a step > 0 value for that group worker.
+        if isinstance(mediator, GroupMediator) and step > 0:
+            return False
         if owner > self.local_rank:
             return step < self.arrived.get(self.workers[mediator].req, 0)
         return step <= self.rounds.get(self.workers[mediator].req, 0)

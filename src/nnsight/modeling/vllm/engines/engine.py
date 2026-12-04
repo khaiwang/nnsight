@@ -15,7 +15,9 @@ traced request is.
 
 from __future__ import annotations
 
+import asyncio
 import pickle
+import weakref
 from typing import Any
 
 from vllm.v1.engine.llm_engine import LLMEngine
@@ -146,8 +148,74 @@ def collected_from(replies: list, device: Any = None) -> dict:
     )
 
 
+class _CollectBatcher:
+    """Coalesce concurrent async ``collect_nnsight`` requests into batched RPCs.
+
+    Under open-loop async serving, many requests finish in the same engine step
+    (and more finish while a prior utility RPC is in flight). Issuing one
+    ``collective_rpc("collect_nnsight")`` per completion injects a TP/PP engine
+    barrier for every individual request. Batching all completions queued on the
+    event loop into one RPC matches ``NNsightLLMEngine.step`` on the sync path.
+    """
+
+    def __init__(self, engine: Any, loop: asyncio.AbstractEventLoop) -> None:
+        self.engine = engine
+        self.loop = loop
+        self._pending: list[tuple[str, Any, Any, asyncio.Future]] = []
+        self._task: asyncio.Task | None = None
+
+    def submit(self, request_id: str, output: Any, device: Any) -> asyncio.Future:
+        fut = self.loop.create_future()
+        self._pending.append((request_id, output, device, fut))
+        if self._task is None or self._task.done():
+            self._task = self.loop.create_task(self._drain())
+        return fut
+
+    async def _drain(self) -> None:
+        try:
+            while self._pending:
+                # Yield one event-loop turn so completions delivered in the same
+                # AsyncLLM output packet coalesce into one collective_rpc.
+                await asyncio.sleep(0)
+                batch = self._pending
+                self._pending = []
+                ids: list[str] = []
+                seen: set[str] = set()
+                outputs: dict[str, Any] = {}
+                for req_id, output, _, _ in batch:
+                    if req_id not in seen:
+                        seen.add(req_id)
+                        ids.append(req_id)
+                    if output is not None:
+                        outputs[req_id] = output
+                args = (ids, ids, pickle.dumps(outputs)) if outputs else (ids, ids)
+                try:
+                    replies = await self.engine.collective_rpc("collect_nnsight", args=args)
+                except BaseException as exc:
+                    for _, _, _, fut in batch:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    return
+                by_device: dict[Any, dict] = {}
+                for req_id, _, device, fut in batch:
+                    if fut.done():
+                        continue
+                    if device not in by_device:
+                        by_device[device] = collected_from(replies, device)
+                    fut.set_result(by_device[device].get(req_id))
+        finally:
+            self._task = None
+            if self._pending:
+                self._task = self.loop.create_task(self._drain())
+
+
+_COLLECT_BATCHERS: weakref.WeakKeyDictionary[Any, weakref.WeakKeyDictionary[Any, _CollectBatcher]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 async def acollect(engine: Any, request_id: str, output: Any = None, device: Any = None) -> dict | None:
-    """One finished request's collected values.
+    """One finished request's collected values, coalesced across concurrent completions.
 
     The awaitable form, for the engines whose ``collective_rpc`` is a coroutine.
     ``output`` is the finished ``RequestOutput``, which the worker cannot build
@@ -157,10 +225,23 @@ async def acollect(engine: Any, request_id: str, output: Any = None, device: Any
     tensor-parallel rank of each pipeline stage replies with values; the rest
     reply ``None``. Tensors land on ``device`` when given (see `collected_from`).
     """
-    ids = [request_id]
-    args = (ids, ids) if output is None else (ids, ids, pickle.dumps({request_id: output}))
-    replies = await engine.collective_rpc("collect_nnsight", args=args)
-    return collected_from(replies, device).get(request_id)
+    loop = asyncio.get_running_loop()
+    try:
+        per_engine = _COLLECT_BATCHERS.get(loop)
+        if per_engine is None:
+            per_engine = weakref.WeakKeyDictionary()
+            _COLLECT_BATCHERS[loop] = per_engine
+        batcher = per_engine.get(engine)
+        if batcher is None:
+            batcher = _CollectBatcher(engine, loop)
+            per_engine[engine] = batcher
+    except TypeError:
+        # Engine object does not support weakrefs (e.g., minimal test stub).
+        ids = [request_id]
+        args = (ids, ids) if output is None else (ids, ids, pickle.dumps({request_id: output}))
+        replies = await engine.collective_rpc("collect_nnsight", args=args)
+        return collected_from(replies, device).get(request_id)
+    return await batcher.submit(request_id, output, device)
 
 
 class NNsightLLMEngine(LLMEngine):

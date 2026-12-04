@@ -211,6 +211,19 @@ async def arpc(model: "VLLM", method: str, *args: Any) -> list:
     return result
 
 
+def _code_uses_name(code: CodeType, name: str) -> bool:
+    """Whether ``code`` or any nested code object references ``name``."""
+    stack = [code]
+    while stack:
+        current = stack.pop()
+        if name in current.co_names or name in current.co_freevars:
+            return True
+        for const in current.co_consts:
+            if isinstance(const, CodeType):
+                stack.append(const)
+    return False
+
+
 class Registration:
     """A handle on a block the engine is running for every request.
 
@@ -254,6 +267,12 @@ class Registration:
         self.batched = batched or vectorized
         self.vectorized = vectorized
         self.cleared = False
+        # Verified straight-line vectorized edits without saves or `tracer.iter`
+        # leave nothing for `collect_nnsight` to return and are retired directly
+        # by the worker off `scheduler_output.finished_req_ids`.
+        self.checked = False
+        self.produces_saves = True
+        self._uses_iter = True
 
     def install(self, payload: bytes) -> None:
         """Put the block on the engine. The seam a serve client replaces."""
@@ -280,8 +299,11 @@ class Registration:
             # A plain generate hands an edit's error back on the output, unraised.
             # The engine puts the field on an output only when the request's
             # blocks left something (a save or an error), as `VLLM._finish` reads it.
-            for output in self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked):
+            outputs = self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked)
+            for output in outputs:
                 raise_deferred(getattr(output, "nnsight_error", None))
+            self.produces_saves = self._uses_iter or any(bool(getattr(o, "saves", None)) for o in outputs)
+            self.checked = True
         except Exception:
             self.clear()
             raise
@@ -292,8 +314,11 @@ class Registration:
 
         asked = {} if self.name is None else {"edits": [self.name]}
         try:
-            for output in await self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked):
+            outputs = await self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked)
+            for output in outputs:
                 raise_deferred(getattr(output, "nnsight_error", None))  # absent when the request left nothing, as in `check`
+            self.produces_saves = self._uses_iter or any(bool(getattr(o, "saves", None)) for o in outputs)
+            self.checked = True
         except Exception:
             await self.aclear()
             raise
@@ -555,4 +580,6 @@ class RegisteringTracer(VLLMTracer):
             dict(self.info.frame.f_locals),
             node=self.node,
         )
+        if self.registration is not None:
+            self.registration._uses_iter = _code_uses_name(code, "iter")
         self._payload = dumps(template, tree=model)
