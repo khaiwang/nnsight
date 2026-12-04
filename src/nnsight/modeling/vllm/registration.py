@@ -286,6 +286,18 @@ class Registration:
             self.clear()
             raise
 
+    async def acheck(self) -> None:
+        """`check`, awaited."""
+        from ...intervention.errors import raise_deferred
+
+        asked = {} if self.name is None else {"edits": [self.name]}
+        try:
+            for output in await self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked):
+                raise_deferred(getattr(output, "nnsight_error", None))  # absent when the request left nothing, as in `check`
+        except Exception:
+            await self.aclear()
+            raise
+
     def uninstall(self) -> None:
         """Take the block off the engine. The other half of the seam."""
         rpc(self.model, "nnsight_clear_registered", self.id)
@@ -512,6 +524,8 @@ class RegisteringTracer(VLLMTracer):
             await self.registration.ainstall(self._payload)
             self._payload = None
             self._model._installed_edits.append(self.registration)
+            if self._vectorized:
+                await self.registration.acheck()
         return handled
 
     def execute(self, code: CodeType) -> None:

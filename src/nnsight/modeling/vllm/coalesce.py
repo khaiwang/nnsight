@@ -74,8 +74,14 @@ def tokenwise() -> Callable[[Call], bool]:
         BaseLinearLayerWithLoRA,
     )
 
+    from .pp_envoys import RemoteShell
+
     def eligible(call: Call) -> bool:
         module = call.envoy._module
+        if isinstance(module, RemoteShell):
+            # A module another pipeline stage holds runs here as its meta copy
+            # on the owner's state, so it is judged by that copy's class.
+            module = module._pp_meta
         if isinstance(module, RMSNorm):
             return len(call.args) + len(call.kwargs) == 1
         return isinstance(module, always)
