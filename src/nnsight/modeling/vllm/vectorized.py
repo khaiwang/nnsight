@@ -104,6 +104,22 @@ def _tokenwise() -> Callable[[Call], bool]:
     return tokenwise()
 
 
+def _is_sampled_provider(provider: Optional[str], interleaver: Any) -> bool:
+    """Whether ``provider`` is one of the sampler's per-request locations (`<root>.logits`, `<root>.samples`).
+
+    Needed in addition to `self.batch_group is self.rows` for two paths where
+    `Requests.unflatten()` has not run: (1) a swap on `model.logits` /
+    `model.samples` before sampling, and (2) non-last PP stages receiving or
+    replacing `model.logits` / `model.samples` via `PPInterleaver`.
+    """
+    if not provider:
+        return False
+    root_ref = getattr(interleaver, "root", None)
+    root = root_ref() if callable(root_ref) else None
+    prefix = f"{root.path}." if root is not None and getattr(root, "path", None) else "model."
+    return provider.startswith(prefix) and provider[len(prefix) :] in ("logits", "samples")
+
+
 @functools.cache
 def _tagged(tag: torch.Tag) -> frozenset:
     """The operator names PyTorch tags with ``tag`` on any overload."""
@@ -785,7 +801,11 @@ class VectorMediator(GroupMediator):
         per-request form the block could hold, and handing it over whole would
         let the block compute across requests.
         """
-        sampled = self.batch_group is self.rows
+        pending = getattr(self, "pending", None)
+        sampled = self.batch_group is self.rows or _is_sampled_provider(
+            pending.provider if pending is not None else None,
+            getattr(self, "interleaver", None),
+        )
         rows = self.batch.size if sampled else len(self.batch.token_to_req)
         for tensor in _tensors(value):
             if tensor.dim() == 0 or tensor.shape[0] != rows:
@@ -819,12 +839,16 @@ class VectorMediator(GroupMediator):
         try:
             if pending.event is Event.CALL:
                 return pending._replace(value=self._call(pending.value))
-            return pending._replace(value=_map(pending.value, self._whole))
+            sampled = self.batch_group is self.rows or _is_sampled_provider(
+                pending.provider, getattr(self, "interleaver", None)
+            )
+            return pending._replace(value=_map(pending.value, lambda item: self._whole(item, sampled=sampled)))
         except Exception as error:
             return self.throw(error)
 
-    def _whole(self, value: Value) -> torch.Tensor:
-        if self.batch_group is self.rows:
+    @staticmethod
+    def _whole(value: Value, *, sampled: bool = False) -> torch.Tensor:
+        if sampled:
             if not isinstance(value, Requests) or value.ndim == 0 or value.shape[0] != 1:
                 raise _refused("Replacing a sampled module's value requires one row per request (shape `[1, ...]`)")
             return value.physical.squeeze(1)
@@ -844,7 +868,8 @@ class VectorMediator(GroupMediator):
         if coalescer is not None:
             allowed = coalescer.shares(call) and not coalescer.spans(call)
         else:
-            allowed = _tokenwise()(call)
+            attached_tok = getattr(self.interleaver, "_tokenwise_attached", ())
+            allowed = call.envoy._module in attached_tok or _tokenwise()(call)
         if not allowed:
             raise _refused(f"A call of {call.envoy.path}, which is not declared token-wise")
         if all(isinstance(value, Tokens) for value in found):

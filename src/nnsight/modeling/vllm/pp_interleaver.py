@@ -391,14 +391,14 @@ class PPInterleaver(VLLMInterleaver):
         to absorb), and answering that may park it on another coalesced call.
         """
         stopped = None
-        if self.coalescer is None:
+        if not self._needs_settle(mediators):
             return stopped
         while calls := [
             (mediator, pending.value)
             for mediator in mediators
             if (pending := mediator.pending) is not None and pending.event is Event.CALL
         ]:
-            outcomes = self.coalescer.run(calls)
+            outcomes = self._run_calls(calls)
             for mediator, _ in calls:
                 mediator.pending = None
             for mediator, outcome in outcomes:

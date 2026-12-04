@@ -1304,6 +1304,12 @@ class NNsightGPUModelRunner(GPUModelRunner):
         for envoy in attached.modules():
             self.nnsight_persistent_objects[f"Module:{envoy.path}"] = envoy._module
             self.nnsight_persistent_objects[f"Envoy:{envoy.path}"] = envoy
+        if rows == "token":
+            attached_tok = getattr(interleaver, "_tokenwise_attached", None)
+            if attached_tok is None:
+                attached_tok = set()
+                interleaver._tokenwise_attached = attached_tok
+            attached_tok.add(module)
         if rows is not None and coalescer is not None:
             coalescer.register(module, rows)
 

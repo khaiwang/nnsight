@@ -438,22 +438,90 @@ def test_sampled_logits_and_samples_match_per_request(monkeypatch, without):
     assert_close(ref_lg, vec_lg)
     assert_close(ref_sp, vec_sp)
 
-    # 3. Replacement (`Event.SWAP`) on `model.logits.output`
-    swap_src = "for _ in tracer.all():\n    model.logits.output = model.logits.output * 2.0 + 0.1\n"
+    # 3. Replacement (`Event.SWAP`) on `model.logits.output` and `model.samples.output`
+    swap_src = (
+        "for _ in tracer.all():\n"
+        "    model.logits.output = model.logits.output * 2.0 + 0.1\n"
+        "    model.samples.output = model.samples.output * 0 + 3\n"
+    )
     (ref_lg, ref_sp, _), (vec_lg, vec_sp, _) = run_sampled(swap_src)
     assert_close(ref_lg, vec_lg)
     assert_close(ref_sp, vec_sp)
 
 
+def test_sampled_provider_before_unflatten_and_on_non_last_pp_stage():
+    """Provider-based sampled detection handles pre-unflatten swaps and PP non-last stages where `unflatten()` never runs."""
+    from nnsight.intervention.interleaver import Event, Pending
+    from nnsight.modeling.vllm.vectorized import VectorMediator
+
+    lengths = [3, 5, 2]
+    batch = SimpleNamespace(
+        size=3,
+        spans=[(0, 3), (3, 5), (8, 2)],
+        token_to_req=torch.repeat_interleave(torch.arange(3), torch.tensor(lengths)),
+    )
+    # Non-last PP stage / pre-unflatten: batch_group is token span, NOT rows
+    worker = SimpleNamespace(
+        batch=batch,
+        batch_group=[0, 10],
+        rows=[0, 3],
+        interleaver=SimpleNamespace(root=lambda: SimpleNamespace(path="model")),
+        pending=Pending(Event.VALUE, "model.logits"),
+        _whole=VectorMediator._whole,
+    )
+    lifted = VectorMediator._lift(worker, torch.randn(3, D))
+    assert isinstance(lifted, Requests) and lifted.shape == (1, D)
+
+    # Token-level provider on the same non-last PP stage still lifts as Tokens
+    worker.pending = Pending(Event.VALUE, "model.model.layers.40.output")
+    tok_lifted = VectorMediator._lift(worker, torch.randn(10, D))
+    assert isinstance(tok_lifted, Tokens) and tok_lifted.physical.shape == (10, D)
+
+    # Pre-unflatten SWAP on `model.logits` / `model.samples` accepts Requests([G, 1, ...]) and refuses Tokens / wrong shape
+    req_logits = Requests(torch.randn(3, 1, D), batch)
+    assert VectorMediator._whole(req_logits, sampled=True).shape == (3, D)
+    req_samples = Requests(torch.zeros(3, 1, dtype=torch.long), batch)
+    assert VectorMediator._whole(req_samples, sampled=True).shape == (3,)
+    for bad in (Tokens(torch.randn(10, D), batch), Requests(torch.randn(3), batch), Requests(torch.randn(3, 2, D), batch)):
+        with pytest.raises(vectorized_module.NotVectorizable):
+            VectorMediator._whole(bad, sampled=True)
+
+
 def test_module_call_without_coalescer(monkeypatch):
-    """`NNSIGHT_VLLM_COALESCE=0` (`coalescer=None`) still allows token-wise calls in a vectorized edit."""
-    source = loop("h[:] = model.decoder_blocks[0].mix(h)")
+    """`NNSIGHT_VLLM_COALESCE=0` (`coalescer=None`) allows token-wise and `rows='token'` attached calls, including under PP."""
+    from torch import nn
+    from nnsight.modeling.vllm.pp import PPModuleMap
+    from nnsight.modeling.vllm.pp_interleaver import PPInterleaver
+
+    class CustomProbe(nn.Module):
+        def __init__(self):
+            super().__init__()
+            torch.manual_seed(11)
+            self.w = nn.Parameter(torch.randn(D, D))
+
+        def forward(self, x):
+            return x @ self.w
+
+    # 1. Built-in token-wise on Tokens & Requests + custom `rows="token"` attached module without coalescer
+    source = (
+        "out_r = nnsight.save(list())\n"
+        + loop(
+            "h[:] = model.decoder_blocks[0].mix(h)\n"
+            "h[:] = model.custom_probe(h)\n"
+            "out_r.append(model.output_projection(h[-1:]).clone())\n"
+        )
+    )
     torch.manual_seed(3)
     inputs = [torch.randn(sum(n for _, n in spans), D) for spans in TOGETHER]
     results = []
     for is_vectorized in (False, True):
         engine = Engine(monkeypatch)
         engine.interleaver.coalescer = None
+        probe = CustomProbe()
+        engine.interleaver.shared = False
+        engine.model._add_envoy("custom_probe", probe)
+        engine.interleaver.shared = True
+        engine.interleaver._tokenwise_attached = {probe}
         block = Mediator(
             compile(source, "<edit>", "exec"),
             {"torch": torch, "nnsight": nnsight},
@@ -469,7 +537,30 @@ def test_module_call_without_coalescer(monkeypatch):
     assert_close(ref_out, vec_out)
     assert_close(ref_saves, vec_saves)
 
-    # Non-token-wise module is still refused when coalescer is None.
+    # 2. PPInterleaver.settle with coalescer=None resumes vectorized module calls instead of stalling
+    pp_map = PPModuleMap(1)
+    pp_map.set_derived_owners({f"decoder_blocks.{i}": 0 for i in range(4)})
+    pp_link = SimpleNamespace(local=0, world=1, peers=[], drop=lambda req: None)
+    pp_interleaver = PPInterleaver(pp_map, pp_link, local_rank=0, device=torch.device("cpu"))
+    engine_pp = Engine(monkeypatch, interleaver=pp_interleaver, pp=True)
+    engine_pp.interleaver.coalescer = None
+    pp_src = loop("h[:] = model.decoder_blocks[0].mix(h)")
+    block = Mediator(
+        compile(pp_src, "<edit>", "exec"),
+        {"torch": torch, "nnsight": nnsight},
+        {"model": engine_pp.model, "tracer": engine_pp.tracer},
+    )
+    engine_pp.requests.register("edit", block, {}, vectorized=True)
+    for rid in "abc":
+        engine_pp.arrive(rid, edits=["edit"])
+    pp_out = engine_pp.step(PREFILL, inputs[0].clone())
+    assert engine_pp.requests.groups, "expected vectorized group"
+    assert engine_pp.requests.groups[0].exception is None, engine_pp.requests.groups[0].exception
+    assert engine_pp.requests.groups[0].looped
+    assert not torch.equal(pp_out, Engine(monkeypatch).step(PREFILL, inputs[0].clone()))
+    engine_pp.finish("a", "b", "c")
+
+    # 3. Non-token-wise module is still refused when coalescer is None.
     engine = Engine(monkeypatch)
     engine.interleaver.coalescer = None
     bad_source = loop("h[:] = model.decoder_blocks[0](h)")
@@ -490,10 +581,12 @@ def test_module_call_without_coalescer(monkeypatch):
 
 def test_load_async_uses_llm_class_usage_context(monkeypatch):
     """`VLLM._load_async` matches `vllm.LLM` by passing `UsageContext.LLM_CLASS`."""
+    import inspect
     import vllm.v1.engine.async_llm as async_llm_mod
     from vllm.usage.usage_lib import UsageContext
     from nnsight.modeling.vllm.vllm import VLLM
 
+    assert "usage_context" in inspect.signature(async_llm_mod.AsyncLLM.from_engine_args).parameters
     captured = {}
 
     def fake_from_engine_args(engine_args, **kwargs):
@@ -506,6 +599,9 @@ def test_load_async_uses_llm_class_usage_context(monkeypatch):
     stub.taps = ()
     stub._load_async("dummy-model", gpu_memory_utilization=0.85)
     assert captured["kwargs"].get("usage_context") is UsageContext.LLM_CLASS
+    assert captured["engine_args"].model == "dummy-model"
+    assert captured["engine_args"].enforce_eager is True
+    assert captured["engine_args"].gpu_memory_utilization == 0.85
 
 
 def test_every_place_nnsight_acts_for_the_running_block_has_a_decision():

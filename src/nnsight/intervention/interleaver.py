@@ -129,6 +129,13 @@ class Call(NamedTuple):
     kwargs: dict
 
 
+class _CallOutcome(NamedTuple):
+    """Outcome of running a parked module call directly when no coalescer is installed."""
+
+    value: Any
+    error: Optional[BaseException]
+
+
 class EarlyStopException(Exception):
     """Raised by an intervention to halt the model run early.
 
@@ -780,8 +787,9 @@ class Interleaver:
         self.defer_exceptions = False
         # What runs the module calls workers park on (see intervention/coalesce.py),
         # or None, in which case a worker runs its own module calls where it
-        # makes them. Set by a runtime whose workers share a forward.
+        # makes them (except workers with `intercepts_calls=True`, e.g. vectorized).
         self.coalescer: Optional["Coalescer"] = None
+        self._intercepts_calls: bool = False
 
     def reindex(self) -> None:
         """Rebuild the parked set, cache routes and `busy` from `mediators`.
@@ -792,6 +800,7 @@ class Interleaver:
         """
         self.observers = {}
         self.busy = bool(self.mediators)
+        self._intercepts_calls = any(m.intercepts_calls for m in self.mediators)
         self._reindex_parked()
 
         for mediator in self.mediators:
@@ -841,6 +850,7 @@ class Interleaver:
                     continue
                 mediator.start(self)
             # A block can call a module before its first read.
+            self._intercepts_calls = any(m.intercepts_calls for m in self.mediators)
             stopped = self.settle(self.mediators)
             if stopped is not None:
                 raise stopped
@@ -1108,38 +1118,49 @@ class Interleaver:
         mediator.pending = None
         return None if self.defer_exceptions else exception
 
+    def _needs_settle(self, mediators: list) -> bool:
+        """O(1) fast check whether `settle` needs to scan `mediators` for `Event.CALL`."""
+        if self.coalescer is not None:
+            return True
+        if mediators is self.mediators:
+            return self._intercepts_calls
+        return any(m.intercepts_calls for m in mediators)
+
+    def _run_calls(self, calls: list) -> list:
+        """Run parked module calls via the coalescer, or directly when none is installed."""
+        if self.coalescer is not None:
+            return self.coalescer.run(calls)
+        outcomes = []
+        for mediator, call in calls:
+            try:
+                outcomes.append((mediator, _CallOutcome(call.envoy._run(*call.args, **call.kwargs), None)))
+            except Exception as error:
+                outcomes.append((mediator, _CallOutcome(None, error)))
+        return outcomes
+
     def settle(self, mediators: list) -> Optional[EarlyStopException]:
         """Run the module calls ``mediators`` are parked on, until none is.
 
-        Each round hands every parked call to the coalescer, which runs calls of
-        one module as one call where it can, and resumes each caller with its
-        result or its error. A resumed worker may park on another call, which the
-        next round runs, so workers that make the same chain of calls stay
-        together through it.
+        Each round hands every parked call to the coalescer (or runs it directly
+        when no coalescer is installed and a worker sets `intercepts_calls`),
+        and resumes each caller with its result or its error. A resumed worker
+        may park on another call, which the next round runs, so workers that
+        make the same chain of calls stay together through it.
 
         Whoever switches into workers calls this afterwards: `handle` for a
         visit, `__enter__` for workers that call a module before their first
         read, and a driver that starts or resumes workers itself. Returns an
         early stop a worker raised, for the caller to raise when it is done.
-        Does nothing on a run with no coalescer, where no worker parks on a call.
         """
         stopped = None
+        if not self._needs_settle(mediators):
+            return stopped
         while calls := [
             (mediator, pending.value)
             for mediator in mediators
             if (pending := mediator.pending) is not None and pending.event is Event.CALL
         ]:
-            if self.coalescer is not None:
-                outcomes = self.coalescer.run(calls)
-            else:
-                from types import SimpleNamespace
-
-                outcomes = []
-                for mediator, call in calls:
-                    try:
-                        outcomes.append((mediator, SimpleNamespace(value=call.envoy._run(*call.args, **call.kwargs), error=None)))
-                    except Exception as error:
-                        outcomes.append((mediator, SimpleNamespace(value=None, error=error)))
+            outcomes = self._run_calls(calls)
             # No caller is parked on its call from here on: a module that one
             # resumed worker runs can visit a location another is yet to be
             # resumed at, and must not find that worker's finished call there.
