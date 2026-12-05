@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import warnings
 import weakref
 from collections import deque
@@ -650,7 +651,7 @@ class Store:
     def flush(self) -> None:
         """Return once every tensor handed to ``put`` is durably in the file(s)."""
         with self._lock:
-            if self._closed:
+            if self._closed or self.capacity == 0:
                 return
             self._check_error()
             self._reap_inflight(block_all=True)
@@ -674,6 +675,12 @@ class Store:
             pass
 
     def close(self) -> None:
+        """Stop the writer and release pinned shared memory.
+
+        Call ``flush()`` beforehand if queued writes must reach disk; closing
+        without flushing waits for in-flight CUDA DMA to finish safely before
+        unmapping the ring, but does not wait to submit un-reaped GPU transfers.
+        """
         with self._lock:
             if self._closed:
                 return
@@ -685,13 +692,14 @@ class Store:
                     pass
                 self._atexit_cb = None
 
-            # Wait for any in-flight D2H DMA on self.stream BEFORE unregistering
-            # CUDA host memory or unmapping the ring!
-            if self.stream is not None and self._inflight:
-                try:
-                    self.stream.synchronize()
-                except Exception:
-                    pass
+            # Wait for every in-flight D2H DMA event BEFORE unregistering CUDA
+            # host memory or unmapping the ring (even if devices switched).
+            for _, ev, _, _, _ in self._inflight:
+                if ev is not None:
+                    try:
+                        ev.synchronize()
+                    except Exception:
+                        pass
             self._inflight.clear()
             self.staged_bytes = 0
 
@@ -706,10 +714,7 @@ class Store:
                         pass
                 self._cmd_fd = None
                 if self._ack_fd is not None and self._ack_poller is not None:
-                    deadline = 5.0
-                    import time
-
-                    t_end = time.monotonic() + deadline
+                    t_end = time.monotonic() + 5.0
                     while True:
                         remaining = t_end - time.monotonic()
                         if remaining <= 0:
