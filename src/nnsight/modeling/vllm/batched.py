@@ -88,6 +88,11 @@ class BatchContext:
         self.ends = (torch.tensor([start for start, _ in spans], dtype=torch.int64) + lengths - 1).to(device)
         self.token_to_req = torch.repeat_interleave(torch.arange(self.size), lengths).to(device)
         self.state = state
+        # For a vectorized edit (see ``vectorized``): whether the engine may
+        # run a prompt in pieces, and which requests' tokens this step reach
+        # the end of their prompt (all of them, unless the runner says otherwise).
+        self.pieces = False
+        self.final = [True] * self.size
 
     def _rows(self, tensor: torch.Tensor, dim: int) -> tuple:
         if tensor.shape[dim] != self.size:

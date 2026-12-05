@@ -264,7 +264,7 @@ def test_every_call_the_flat_rows_take_is_the_call_on_each_requests_own_rows():
 
         def batch():
             ends = torch.tensor([start + n - 1 for start, n in spans])
-            return SimpleNamespace(size=4, spans=spans, ends=ends, token_to_req=torch.repeat_interleave(torch.arange(4), torch.tensor(lengths)))
+            return SimpleNamespace(size=4, spans=spans, ends=ends, token_to_req=torch.repeat_interleave(torch.arange(4), torch.tensor(lengths)), pieces=False, final=[True] * 4)
 
         def operand(a, group, rows=None, member=None):
             if a == "tokens":
@@ -381,3 +381,75 @@ ACCEPTED_ON_TOKENS = [
     'resolve_neg', 'round', 'rsqrt', 'select', 'sgn', 'sigmoid', 'sign', 'signbit', 'sin', 'sinc', 'sinh', 'softmax', 'sqrt', 'square', 'squeeze',
     'std', 'sub', 'sum', 'tan', 'tanh', 'to', 'true_divide', 'trunc', 'unfold', 'unsqueeze', 'var', 'view', 'xlogy',
 ]
+
+
+# A prompt that runs in pieces (chunked prefill, or a prefix served from the cache).
+WHOLE = [[("a", 3), ("b", 5)], [("a", 1), ("b", 1)], [("a", 1), ("b", 1)]]
+# "b"'s five prompt tokens as three and two; "a" is already decoding when "b"'s last piece runs.
+IN_PIECES = [[("a", 3), ("b", 3)], [("a", 1), ("b", 2)], [("a", 1), ("b", 1)], [("b", 1)]]
+PARTIAL = [{"b"}, set(), set(), set()]
+
+EVERY_STEP = "log = nnsight.save(list())\n" + loop(
+    "h[:] += 0.5 * h.norm(dim=-1, keepdim=True) * direction\n"
+    "h[-1] += direction\n"
+    "log.append(h[-1].clone())\n"
+    "late = model.decoder_blocks[3].output\n"
+    "late[-1:] = torch.where((h[-1:] @ probe).unsqueeze(-1) > 0, late[-1:] + direction, late[-1:])\n"
+    "h[:] += (step >= 1) * 1.0 * direction"
+)
+AT_PREFILL = H + "h[:] *= 2\nacts = nnsight.save([h.clone(), (h + 1).clone()])\nlast = nnsight.save(h[-1].clone())\n"
+
+
+def run_schedule(monkeypatch, source, schedule, partial, is_vectorized, pieces):
+    """Run ``source`` over ``schedule``; return each request's output rows in order, and its saves."""
+    torch.manual_seed(7)
+    feed = {rid: torch.randn(8, D) for rid in "ab"}  # each request's rows, the same whatever the schedule
+    used = dict.fromkeys(feed, 0)
+    engine = Engine(monkeypatch)
+    engine.requests.pieces = pieces
+    block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
+    engine.requests.register("edit", block, {}, vectorized=is_vectorized)
+    for rid in feed:
+        engine.arrive(rid, edits=["edit"])
+    rows = {rid: [] for rid in feed}
+    for spans, short in zip(schedule, partial):
+        x = torch.cat([feed[rid][used[rid] : used[rid] + n] for rid, n in spans])
+        engine.requests.partial = short
+        out = engine.step(spans, x)
+        start = 0
+        for rid, n in spans:
+            rows[rid].append(out[start : start + n])
+            used[rid] += n
+            start += n
+    finished = engine.finish(*feed)
+    return {rid: torch.cat(parts) for rid, parts in rows.items()}, {rid: registered(request) for rid, request in finished.items()}
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("source", [EVERY_STEP, AT_PREFILL], ids=["every_step", "at_prefill"])
+def test_a_prompt_in_pieces_gives_what_the_whole_prompt_gives(monkeypatch, source):
+    ref_rows, ref_saves = run_schedule(monkeypatch, source, WHOLE, [set()] * 3, is_vectorized=False, pieces=False)
+    rows, saves = run_schedule(monkeypatch, source, IN_PIECES, PARTIAL, is_vectorized=True, pieces=True)
+    assert_close(ref_rows, rows)
+    assert_close(ref_saves, saves)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ("h[:] += h.norm(dim=-1).mean() * direction", "`mean` over a request's tokens"),
+        ("h[:] += (h[-1] @ probe) * direction", "computed from its last token"),
+        ("x = nnsight.save(h[0].clone())", "A request's first token"),
+        ("x = nnsight.save(h.shape[0] * 1)", "The number of a request's tokens"),
+    ],
+)
+def test_what_needs_the_whole_prompt_is_refused_where_a_prompt_may_run_in_pieces(monkeypatch, body, message):
+    engine = Engine(monkeypatch)
+    engine.requests.pieces = True
+    block = Mediator(compile(loop(body), "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
+    engine.requests.register("edit", block, {}, vectorized=True)
+    engine.arrive("a", edits=["edit"])
+    engine.step([("a", 3)], torch.randn(3, D))
+    (taken,) = engine.finish("a")["a"].harvested.values()
+    assert message in taken["error"]["message"] and "chunked prefill or prefix caching" in taken["error"]["message"]

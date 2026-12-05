@@ -375,6 +375,8 @@ def read(where: dict, directory: Optional[str] = None) -> Any:
     pipeline parallelism, which names the records by ``key``: that gives the
     tensor, or the list of tensors when the exported value was a sequence.
     """
+    if "parts" in where:  # a vectorized edit's rows of a prompt that ran in pieces, one record per piece
+        return torch.cat([read(part, directory) for part in where["parts"]])
     if "file" not in where:
         found = find(where["key"], directory)
         if "rows" in where:  # one request's rows of a batched edit's write (`BatchContext.export`)

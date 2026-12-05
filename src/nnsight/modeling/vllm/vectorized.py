@@ -78,6 +78,14 @@ def _refused(what: str) -> NotVectorizable:
     return NotVectorizable(f"{what}; a vectorized edit does not accept it. Run this edit without vectorized=True, once per request.")
 
 
+def _pieces(what: str) -> NotVectorizable:
+    """A refusal that holds only on an engine that may run a prompt in pieces."""
+    return _refused(
+        f"{what}, on an engine with chunked prefill or prefix caching: a prompt may pass a layer in pieces, "
+        "and a vectorized edit there has each token alone and the last prompt token"
+    )
+
+
 # Operator methods under the names PyTorch tags.
 _OPERATORS = {
     "__add__": "add", "__radd__": "add", "__iadd__": "add_",
@@ -225,6 +233,11 @@ class Requests(Value):
 
     shape = property(lambda self: self.physical.shape[1:])
     ndim = property(lambda self: self.physical.dim() - 1)
+    #: Whether the value was computed from the request's tokens (its last
+    #: token, a module's rows), as every `Requests` but the step number is.
+    #: When a prompt runs in pieces, such a value is the request's only on
+    #: the piece that holds its last prompt token (see `_pieces`).
+    from_tokens = True
 
     def __len__(self) -> int:
         return self.shape[0]
@@ -263,6 +276,8 @@ class Tokens(Value):
     @property
     def shape(self) -> tuple:
         """One request's shape. Its first entry, the request's number of tokens, is a value per request."""
+        if self.batch.pieces:
+            raise _pieces("The number of a request's tokens (`.shape`)")
         lengths = torch.tensor([length for _, length in self.batch.spans], device=self.physical.device)
         return (Requests(lengths, self.batch), *self.physical.shape[1:])
 
@@ -283,8 +298,24 @@ class Tokens(Value):
                 "A position among a request's tokens other than the first or the last (`x[0]`, `x[-1]`, `x[:1]`, `x[-1:]`): "
                 "requests have different numbers of tokens, so any other is a different number of rows, or none, for some"
             )
+        if not last and self.batch.pieces:
+            raise _pieces("A request's first token (`x[0]`, `x[:1]`)")
         rows = self.batch.ends if last else self.batch.ends - torch.tensor([length - 1 for _, length in self.batch.spans], device=self.batch.ends.device)
         return rows[:, None] if keep else rows
+
+    def _put(self, rows: torch.Tensor, where: tuple, new: Any, each: bool) -> None:
+        """Write ``new`` to one token of each request (``where``), for the requests whose last prompt token this step holds.
+
+        On a piece that stops short of a prompt's end, the row at the end of
+        the piece is not the request's last token, and is left as it is.
+        ``each`` says ``new`` has an entry per request.
+        """
+        final = self.batch.final
+        if all(final):
+            rows[where] = new
+            return
+        keep = torch.tensor(final, device=rows.device)
+        rows[(where[0][keep], *where[1:])] = new[keep] if each else new
 
     def __getitem__(self, index: Any) -> Value:
         first, rest = (index[0], index[1:]) if isinstance(index, tuple) else (index, ())
@@ -294,7 +325,7 @@ class Tokens(Value):
             return Tokens(self.physical[index], self.batch)
         rows, where = self.physical, (self._positions(first), *rest)
         selected = Requests(None, self.batch)
-        selected._read, selected._write = (lambda: rows[where]), (lambda new: rows.__setitem__(where, new))
+        selected._read, selected._write = (lambda: rows[where]), (lambda new: self._put(rows, where, new, each=True))
         selected.origin = (rows, repr(index))
         return selected
 
@@ -312,7 +343,8 @@ class Tokens(Value):
             return
         if isinstance(value, Tokens):
             raise _refused("Storing a value per token into one token of each request")
-        self.physical[(self._positions(first), *rest)] = value.physical if isinstance(value, Requests) else value
+        each = isinstance(value, Requests)
+        self._put(self.physical, (self._positions(first), *rest), value.physical if each else value, each)
 
 
 def _all_tokens(first: Any) -> bool:
@@ -334,6 +366,10 @@ def _rows(value: Any, rank: int, batch: Any) -> Any:
             raise _refused("Combining per-token values of different numbers of dimensions (one request would line them up from the last dimension)")
         return value.physical
     if isinstance(value, Requests):
+        if batch.pieces and value.from_tokens:
+            # The tokens of an earlier piece have left the layer before the
+            # value exists, and on an earlier piece it is not yet the request's.
+            raise _pieces("Combining a request's tokens with a value computed from its last token or from a module (use a constant measured beforehand)")
         own = value.physical.dim() - 1
         if own > rank or (own == rank and value.physical.shape[1] != 1):
             raise _refused(f"Combining a request's tokens with a per-request value of shape {tuple(value.shape)}, which has a token axis of its own")
@@ -452,6 +488,7 @@ def _each(func: Callable, name: str, args: tuple, kwargs: dict) -> Any:
             target._write(tensors[0])
         return target
     out = run(tensors)
+    from_tokens = any(value.from_tokens for value in found if isinstance(value, Requests))
     if isinstance(out, torch.Tensor) and any(
         value._read is not None and out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
         for value, tensor in zip(found, tensors)
@@ -459,7 +496,12 @@ def _each(func: Callable, name: str, args: tuple, kwargs: dict) -> Any:
         again = Requests(None, batch)
         again._read = lambda: run([value.physical for value in found])
         return again
-    return _wrap(out, batch, len(tensors[0]), Requests)
+
+    def note(value: Value) -> Value:
+        value.from_tokens = from_tokens
+        return value
+
+    return _map(_wrap(out, batch, len(tensors[0]), Requests), note)
 
 
 class _Slot:
@@ -545,6 +587,8 @@ def _segment(name: str, args: tuple, kwargs: dict, batch: Any) -> Optional[Reque
     dim = kwargs.get("dim", args[1] if len(args) > 1 else None)
     if name not in _SEGMENT or len(args) > 2 or set(kwargs) - {"dim"} or dim not in (None, 0, -rows.dim()):
         return None
+    if batch.pieces:
+        raise _pieces(f"`{name}` over a request's tokens")
     lengths = torch.tensor([length for _, length in batch.spans], device=rows.device)
     # A half-precision reduction is accumulated in float32 and rounded once.
     dtype = rows.dtype
@@ -564,34 +608,73 @@ def _segment(name: str, args: tuple, kwargs: dict, batch: Any) -> Optional[Reque
     return Requests(out.to(dtype), batch)
 
 
-def split(value: Any, batch: Any) -> list:
+def split(value: Any, batch: Any, mark: bool = False) -> list:
     """``value`` as one value per request.
 
     A `Requests` gives each request its entry, a `Tokens` its rows, a
     `Handles` its record; a list, tuple or dict gives each request the same
     container of its items' parts. Anything else is the same for all.
+
+    With ``mark`` a request's rows of a per-token value come as `Rows`, so
+    that the rows of a prompt's pieces can be joined (`joined`, `plain`).
     """
     if isinstance(value, Handles):
-        return value.records()
+        records = value.records()
+        return [Rows([record]) for record in records] if mark and value.per_token else records
     if isinstance(value, Requests):
         return list(value.physical.unbind(0))
     if isinstance(value, Tokens):
-        return list(value.physical.split([length for _, length in batch.spans]))
+        parts = list(value.physical.split([length for _, length in batch.spans]))
+        return [Rows([part]) for part in parts] if mark else parts
     if isinstance(value, (list, tuple)):
-        items = [split(item, batch) for item in list.__iter__(value)] if isinstance(value, list) else [split(item, batch) for item in value]
+        items = [split(item, batch, mark) for item in (list.__iter__(value) if isinstance(value, list) else value)]
         return [type(value)(parts[index] for parts in items) if isinstance(value, tuple) else [parts[index] for parts in items] for index in range(batch.size)]
     if isinstance(value, dict):
-        items = {key: split(item, batch) for key, item in value.items()}
+        items = {key: split(item, batch, mark) for key, item in value.items()}
         return [{key: parts[index] for key, parts in items.items()} for index in range(batch.size)]
     return [value] * batch.size
+
+
+class Rows:
+    """One request's rows of a per-token value, as the tensors (or export records) of the pieces its prompt ran in."""
+
+    def __init__(self, pieces: list) -> None:
+        self.pieces = pieces
+
+
+def joined(earlier: Any, later: Any) -> Any:
+    """What a request saved over two pieces of its prompt: its per-token rows from both, anything else from the later."""
+    if isinstance(earlier, Rows) and isinstance(later, Rows):
+        return Rows(earlier.pieces + later.pieces)
+    if isinstance(later, (list, tuple)) and isinstance(earlier, type(later)) and len(earlier) == len(later):
+        return type(later)(joined(a, b) for a, b in zip(earlier, later))
+    if isinstance(later, dict) and isinstance(earlier, dict) and earlier.keys() == later.keys():
+        return {key: joined(earlier[key], later[key]) for key in later}
+    return later
+
+
+def plain(value: Any) -> Any:
+    """A request's part of a saved value with its `Rows` as one tensor, or as one export record (``parts`` when several)."""
+    if isinstance(value, Rows):
+        pieces = value.pieces
+        if isinstance(pieces[0], torch.Tensor):
+            return pieces[0] if len(pieces) == 1 else torch.cat(pieces)
+        return pieces[0] if len(pieces) == 1 else {"parts": pieces}
+    if isinstance(value, (list, tuple)):
+        return type(value)(plain(item) for item in value)
+    if isinstance(value, dict):
+        return {key: plain(item) for key, item in value.items()}
+    return value
 
 
 class Handles(Value):
     """Where each request's rows of one export are (see ``store``): one write for the group, one record per request."""
 
-    def __init__(self, handle: Optional[dict], starts: list, lengths: list, batch: Any) -> None:
+    def __init__(self, handle: Optional[dict], starts: list, lengths: list, batch: Any, per_token: bool = True) -> None:
         super().__init__(None, batch)
         self.handle, self.starts, self.lengths = handle, starts, lengths
+        #: Whether the rows are the requests' tokens (joined over a prompt's pieces) or a per-request value's.
+        self.per_token = per_token
 
     def records(self) -> list:
         handle = self.handle
@@ -634,7 +717,9 @@ class EverySteps(Iterations):
         previous = mediator.iteration
         try:
             mediator.iteration = 0  # this worker's first visit of each location is this step's
-            yield Requests(torch.tensor(mediator.steps, device=mediator.batch.token_to_req.device), mediator.batch)
+            step = Requests(torch.tensor(mediator.steps, device=mediator.batch.token_to_req.device), mediator.batch)
+            step.from_tokens = False  # known for every piece of a prompt
+            yield step
             mediator.looped = True
             _stateless(mediator, before)
             mediator._iteration = 1  # no visit of this worker's: it parks until its step is closed
@@ -850,4 +935,4 @@ def exported(value: Value, write: Callable[..., Optional[dict]], tags: dict) -> 
         starts, lengths, rows = [member * each for member in range(batch.size)], [each] * batch.size, value.physical.flatten(0, 1)
     else:
         raise _refused("Exporting a value with no rows (export a tensor of at least one dimension per request)")
-    return Handles(write(rows, **tags), starts, lengths, batch)
+    return Handles(write(rows, **tags), starts, lengths, batch, per_token=isinstance(value, Tokens))
