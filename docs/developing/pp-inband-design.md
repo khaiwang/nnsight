@@ -51,24 +51,24 @@ buffers, which would fail on a key it does not expect. A value from stage 0
 reaches stage 2 by being re-sent from stage 1 with stage 1's own.
 
 **Backward.** After the last stage samples, its outbox holds what it served
-this step. vLLM calls `sample_tokens` on every stage for every step that ran
-a forward, in step order, under both schedulers and both executors, so the
-last stage broadcasts the outbox and the `ROUND` marks on the pipeline group
-(`broadcast_tensor_dict`) at the end of its `sample_tokens`, and the earlier
-stages receive it at the end of theirs. The broadcast carries the entries of
-the stages between as well, which the stages before them lack, but not the
-first stage's, which every later stage already got forward. A stage relays a
-copy taken when the entry arrived, since its own copy of the block may change
-the value it was handed in place.
-
-On vLLM 0.33's V2 runner this exchange is what orders the steps. The engine
-keeps `pp_size + 1` steps in flight under async scheduling, and vLLM's own
-sampled-token broadcast runs on a side stream and is read `pp_size` steps
-later, so by itself an earlier stage could start a later step before the last
-stage has sampled this one. The earlier stage waits in the exchange until the
-last stage has sampled, so it holds a step's values before its next forward.
-The cost is that the steps in flight no longer overlap (see "Costs and
-limits").
+this step. vLLM calls `sample_tokens` on every stage for every forward step
+in step order, under both schedulers and both executors. Rather than forcing
+every earlier stage to wait in a collective broadcast on every step, each
+non-last stage checks its live mediator state at the end of its forward pass
+(`_stage_needs_backward`) and attaches its rank to a `WAITERS` metadata key in
+the forward `IntermediateTensors` only if it actually has a live worker parked
+on a later stage (a per-request trace, a stateful `batched=True` edit, or an
+unlearned `vectorized=True` template whose `looped` flag is not yet known).
+At the end of `sample_tokens`:
+- Stages not in `WAITERS` skip the exchange completely, so vLLM's concurrent
+  pipeline microbatches (`max_concurrent_batches = pp_size + 1`) overlap freely.
+- When `WAITERS` is non-empty, the last stage flushes its outbox, relayed
+  middle-stage entries, and `ROUND` marks (carrying each request's completed
+  round count so `arrived[req]` catches up cleanly after skipped steps) and
+  sends them point-to-point over `Link`'s existing gloo threads
+  (`send_backward` / `recv_backward`) only to the stages listed in `WAITERS`.
+  Only those waiting stages block in `sample_tokens` until the last stage has
+  sampled.
 
 Up to vLLM 0.27 the branch also carried the backward entries through the
 scheduler (`pp_scheduler.py`), for an executor whose earlier stages never ran
@@ -188,20 +188,14 @@ cost of the transport itself, see "Costs and limits".
 
 ## Costs and limits
 
-- Every decode step, a stage before the last waits in the backward
-  broadcast until the last stage has finished sampling, whether or not
-  anything is sent: `broadcast_tensor_dict` exchanges its header over the
-  CPU group, so the waiting stage's CPU stops there instead of preparing its
-  next step, as it does under vLLM's own GPU-only token broadcast. Measured
-  on Qwen2.5-7B at PP=2 with an empty block, alternating rounds on the same
-  two GPUs, all under `AsyncScheduler`: in-band 45.8 and 36.7 ms per step,
-  the same code with the backward exchange removed 26.2 and 30.5, push 25.9
-  and 33.9. The host's load average was about 3400 on 48 cores, so the size
-  of the gap on a quiet machine is not established. A single forward pass
-  pays it once. Removing it means sending the backward payload only on steps
-  where an earlier stage's copy is waiting on a later stage's value (the
-  stage says so in the forward payload it already sends), which is not
-  implemented.
+- Steps with no waiting earlier stages (`WAITERS` empty — unhooked traffic,
+  stage-local edits, and learned `vectorized=True` templates) perform zero
+  backward communication and overlap vLLM's pipeline microbatches at full
+  concurrency. Only steps where an earlier stage actually parked a worker on a
+  later stage (cross-step per-request traces, `batched=True` edits parked on a
+  later stage, or a `vectorized=True` template's first clean pass) pay a
+  point-to-point gloo round-trip over `Link`, serializing that step so the
+  waiting stage holds the backward payload before its next forward.
 
 - Under tensor parallelism vLLM splits any sent tensor whose element count
   divides by the TP size across the TP ranks and gathers it on the other

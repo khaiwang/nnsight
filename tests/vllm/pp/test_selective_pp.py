@@ -98,9 +98,79 @@ def test_arrived_round_catches_up_after_skipped_steps():
     s0.receive(bwd, forward=False)
     assert s0.arrived["r1"] == 5
 
-    # Backward compatibility: ordinal=0 still increments arrived by +1.
-    s0.receive([(ROUND, 1, "r2", 0, None, None)], forward=False)
-    assert s0.arrived["r2"] == 1
+
+def test_vectorized_known_not_set_on_step0_error():
+    """A VectorMediator whose step 0 fails with an error must NOT be added to
+    vectorized_known, so stages cannot diverge on later requests."""
+    from nnsight.modeling.vllm.vectorized import VectorMediator
+
+    reqs = Requests()
+    reqs.vectorized["reg_err"] = False
+
+    err_group = object.__new__(VectorMediator)
+    err_group.registration = "reg_err"
+    err_group.name = "g0"
+    err_group.members = []
+    err_group.looped = False
+    err_group.exception = RuntimeError("data-dependent failure")
+    err_group.alive = False
+    err_group.pending = None
+    reqs.groups.append(err_group)
+
+    reqs.close([err_group], serve=False)
+    assert "reg_err" not in reqs.vectorized_known
+
+    ok_group = object.__new__(VectorMediator)
+    ok_group.registration = "reg_err"
+    ok_group.name = "g1"
+    ok_group.members = []
+    ok_group.looped = True
+    ok_group.exception = None
+    ok_group.alive = False
+    ok_group.pending = None
+    reqs.groups.append(ok_group)
+
+    reqs.close([ok_group], serve=False)
+    assert "reg_err" in reqs.vectorized_known
+    assert reqs.vectorized["reg_err"] is True
+
+
+def test_zero_token_execute_and_none_sample_tokens_are_safe():
+    """0-token housekeeping execute_model and failed sample_tokens (output=None)
+    must not touch pipeline round counts or invoke backward exchange."""
+    mmap = PPModuleMap(2)
+    mmap.set_derived_owners({"model.layers.0": 0, "model.layers.1": 1}, set())
+    dummy_link = SimpleNamespace(peers=[1], world=2, drop=lambda req: None)
+    interleaver = PPInterleaver(mmap, dummy_link, local_rank=0, device=torch.device("cpu"))
+
+    runner = object.__new__(NNsightGPUModelRunner)
+    runner.nnsight_pp = True
+    runner.nnsight_model = SimpleNamespace(interleaver=interleaver)
+    runner.nnsight_requests = Requests()
+    runner._pipeline_scheduled = []
+    runner._pipeline_sent = {}
+    runner._pipeline_wait_bwd = True  # stale flag from earlier failure
+    runner._pipeline_waiters = {0}
+
+    sched0 = SimpleNamespace(finished_req_ids=set(), num_scheduled_tokens={}, total_num_scheduled_tokens=0)
+    fake_pp = SimpleNamespace(is_last_rank=False, rank_in_group=0, world_size=2)
+    with (
+        patch("nnsight.modeling.vllm.model_runners.GPUModelRunner.get_pp_group", return_value=fake_pp),
+        patch("vllm.v1.worker.gpu.model_runner.GPUModelRunner.execute_model", return_value="empty_output"),
+    ):
+        assert runner.execute_model(sched0) == "empty_output"
+    assert runner._pipeline_wait_bwd is False
+    assert runner._pipeline_waiters == set()
+    assert interleaver.rounds == {}
+
+    # Failed execute_model -> super().sample_tokens returns None -> must not exchange.
+    runner._pipeline_wait_bwd = True
+    with (
+        patch("nnsight.modeling.vllm.model_runners.GPUModelRunner.get_pp_group", return_value=fake_pp),
+        patch("vllm.v1.worker.gpu.model_runner.GPUModelRunner.sample_tokens", return_value=None),
+    ):
+        assert runner.sample_tokens() is None
+    assert runner._pipeline_wait_bwd is False
 
 
 def test_group_needs_backward_conservative_on_batched_stateful():

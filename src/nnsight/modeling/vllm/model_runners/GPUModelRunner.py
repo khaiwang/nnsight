@@ -263,6 +263,7 @@ class Requests:
         """Stop running a block and forget anything it has not handed back."""
         self.templates.pop(registration_id, None)
         self.names.pop(registration_id, None)
+        # Skip backward service for groups being torn down on explicit unregister.
         self.close([group for group in self.groups if group.registration == registration_id], serve=False)
         self.state.pop(registration_id, None)
         self.vectorized.pop(registration_id, None)
@@ -602,7 +603,11 @@ class Requests:
             keep_saves = self.reports is None or self.reports(group)
             if isinstance(group, VectorMediator):
                 self.vectorized[group.registration] = self.vectorized.get(group.registration, False) or group.looped
-                self.vectorized_known.add(group.registration)
+                # Only mark `looped` learned once a pass completes cleanly (or
+                # already observed a loop); a step-0 error must not lock stages
+                # into disagreeing on whether the registration loops.
+                if error is None or group.looped:
+                    self.vectorized_known.add(group.registration)
                 if error is None and keep_saves:
                     self.deliver(group)
             elif error is None and _saved(group):
@@ -946,12 +951,14 @@ class NNsightGPUModelRunner(GPUModelRunner):
     def _group_needs_backward(self, group: Any) -> bool:
         """Whether a single-step group worker needs backward service on this stage.
 
-        ``VectorMediator`` runs a fresh stateless single-step template each step:
-        on an earlier stage it only needs step 0's backward payload to learn
-        ``group.looped``, after which the last stage reports all saves and errors
-        and earlier stages quietly unwind their parked copy. Raw ``GroupMediator``
-        (``batched=True``) exposes ``tracer.batch.state`` across steps, so it stays
-        conservative and receives backward service whenever parked on a later stage.
+        ``VectorMediator`` runs a fresh single-step template each step with no
+        cross-step block-local state (assuming no mutated global or stateful
+        attached-module side effects after a later-stage read): on an earlier
+        stage it only needs a clean first pass to learn ``group.looped``, after
+        which the last stage reports all saves and errors and earlier stages
+        quietly unwind their parked copy. Raw ``GroupMediator`` (``batched=True``)
+        exposes ``tracer.batch.state`` across steps, so it stays conservative and
+        receives backward service whenever parked on a later stage.
         """
         if not self.nnsight_pp or get_pp_group().is_last_rank:
             return True
@@ -1060,9 +1067,16 @@ class NNsightGPUModelRunner(GPUModelRunner):
             inc()
 
         interleaver = self.nnsight_model.interleaver
-        # A dummy run schedules made-up requests, and exchanges nothing.
-        pipeline = self.nnsight_pp and not kwargs.get("dummy_run", False)
+        # Reset per-step backward flags up front so a 0-token or failed step
+        # can never inherit a prior step's wait state.
+        self._pipeline_wait_bwd = False
+        self._pipeline_waiters = set()
+        # A dummy or 0-token housekeeping run executes no forward and never
+        # calls `sample_tokens()`, so it must not touch pipeline state.
         scheduled = scheduler_output.num_scheduled_tokens
+        num_tokens = getattr(scheduler_output, "total_num_scheduled_tokens", None)
+        has_tokens = num_tokens > 0 if num_tokens is not None else bool(scheduled)
+        pipeline = self.nnsight_pp and not kwargs.get("dummy_run", False) and has_tokens
         waiters: set[int] = set()
         if pipeline:
             from ..pp_transport import WAITERS, unpack
@@ -1091,14 +1105,13 @@ class NNsightGPUModelRunner(GPUModelRunner):
                 # this step during its forward, so its step closes here, and
                 # what it served leaves with the activations.
                 if not get_pp_group().is_last_rank:
-                    self._close_step()
                     from vllm.sequence import IntermediateTensors
 
                     from ..pp_transport import WAITERS, pack
 
                     if isinstance(output, IntermediateTensors):
+                        self._close_step()
                         needs_bwd = self._stage_needs_backward(scheduled)
-                        self._pipeline_wait_bwd = needs_bwd
                         if needs_bwd:
                             waiters.add(get_pp_group().rank_in_group)
                         fwd_entries = interleaver.flush_forward()
@@ -1107,13 +1120,16 @@ class NNsightGPUModelRunner(GPUModelRunner):
                             extra[WAITERS] = sorted(waiters)
                         # vLLM sends the dictionary without waiting, and waits for
                         # the send at the top of this stage's next step: the
-                        # tensors added here are kept until then. Never mutate
-                        # `output.tensors` in place: piecewise CUDA graphs reuse
-                        # the captured `IntermediateTensors` object across replays.
+                        # tensors added here are kept until then. Do not mutate
+                        # `output.tensors` in place so any reused `IntermediateTensors`
+                        # wrapper stays clean across steps.
                         self._pipeline_sent = extra
                         if extra:
                             output = IntermediateTensors({**output.tensors, **extra})
+                        # Commit wait flag only after `pack()` and wrapping succeed.
+                        self._pipeline_wait_bwd = needs_bwd
                     else:
+                        self._pipeline_scheduled = []
                         self._pipeline_wait_bwd = False
                 else:
                     self._pipeline_waiters = waiters
@@ -1131,6 +1147,11 @@ class NNsightGPUModelRunner(GPUModelRunner):
     def sample_tokens(self, *args: Any, **kwargs: Any) -> Any:
         output = super().sample_tokens(*args, **kwargs)
         if self.nnsight_pp:
+            if output is None:
+                self._pipeline_wait_bwd = False
+                self._pipeline_waiters = set()
+                self._pipeline_scheduled = []
+                return output
             self._pipeline_exchange_after_sampling()
             # Sampling closes the step on the stage that samples: every block
             # that was going to finish this step has, whether it read
@@ -1146,9 +1167,9 @@ class NNsightGPUModelRunner(GPUModelRunner):
         Stages without a live worker parked on a later stage skip the exchange
         entirely so vLLM's concurrent pipeline microbatches overlap freely. Any
         stage that *did* park on a later stage (cross-step per-request traces,
-        stateful ``batched=True`` edits, or step 0 of a newly registered
-        ``vectorized=True`` template) receives its entries point-to-point over
-        the existing gloo ``Link``.
+        stateful ``batched=True`` edits, or the first clean pass of a newly
+        registered ``vectorized=True`` template) receives its entries
+        point-to-point over the existing gloo ``Link``.
         """
         from ..pp_transport import to_host
 
@@ -1160,9 +1181,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             waiters = self._pipeline_waiters
             self._pipeline_waiters = set()
             if waiters:
-                host_entries = to_host(entries)
-                for dst in sorted(waiters):
-                    interleaver.link.send_backward(dst, host_entries)
+                interleaver.link.send_backward(sorted(waiters), to_host(entries))
         else:
             wait = self._pipeline_wait_bwd
             self._pipeline_wait_bwd = False

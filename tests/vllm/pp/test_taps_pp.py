@@ -11,8 +11,8 @@ pytestmark = pytest.mark.gpu
 
 def test_taps_vectorized_edit_switch_with_logits():
     """Switching vectorized edits under PP=2 + piecewise CUDA graphs (`taps`) must
-    not leak WAITERS across cached IntermediateTensors replays or desync
-    BackwardChannel sequence numbers."""
+    not leak WAITERS across IntermediateTensors replays or desync Link backward
+    deliveries."""
     if torch.cuda.device_count() < 2:
         pytest.skip("PP=2 needs 2 GPUs")
 
@@ -77,16 +77,18 @@ def test_taps_vectorized_edit_switch_with_logits():
             assert len(o.saves["rows"]) == 4
 
         # Third check: skipped early steps followed by a later-stage read (`tracer.iter[3]`)
-        # verifies `arrived[req]` catches up cleanly after skipped backward exchanges.
+        # verifies `arrived[req]` catches up cleanly and delivers real stage-1 values to stage-0.
         with model.trace("The capital of France is", max_tokens=6, temperature=0.0) as tracer:
             with tracer.iter[3]:
                 late_step3 = nnsight.save(late.output[0][-1:].clone())
             with tracer.iter[4]:
-                # Uses stage-1 value from step 3 on stage-0 at step 4 (cross-step backward!).
-                early.output[0][-1:] += late_step3.to(early.output[0].device) * 0.0
+                # Carry real non-zero stage-1 tensor back to stage-0 and verify its value.
+                carried_sum = nnsight.save(late_step3.float().sum())
+                early.output[0][-1:] += late_step3.to(early.output[0].device) * 1e-4
                 early_step4 = nnsight.save(early.output[0][-1:].clone())
         assert late_step3 is not None and late_step3.numel() > 0
         assert early_step4 is not None and early_step4.numel() > 0
+        assert torch.allclose(carried_sum.cpu(), late_step3.float().sum().cpu(), atol=1e-4)
 
         # Fourth check: stateful `batched=True` GroupMediator carrying a stage-1 tensor
         # via `tracer.batch.state[rid]` back to stage-0 on the next step.
@@ -95,17 +97,19 @@ def test_taps_vectorized_edit_switch_with_logits():
             b = tracer.batch
             prevs = [b.state.get(rid) for rid in b.req_ids]
             if any(p is not None for p in prevs):
-                # Touch early layer using state written after stage 1 on the prior step.
+                # Touch early layer using real stage-1 state from the prior step.
                 early_out = early.output[0]
                 for i, p in enumerate(prevs):
                     if p is not None:
                         s, n = b.spans[i]
-                        early_out[s + n - 1] = early_out[s + n - 1] + p.to(early_out.device) * 0.0
+                        early_out[s + n - 1] = early_out[s + n - 1] + p.to(early_out.device) * 1e-4
             late_out = late.output[0]
+            prev_norms = []
             for i, rid in enumerate(b.req_ids):
                 s, n = b.spans[i]
+                prev_norms.append(float(prevs[i].float().norm().item()) if prevs[i] is not None else -1.0)
                 b.state[rid] = late_out[s + n - 1].detach().clone()
-            b.append("seen_prev", torch.tensor([p is not None for p in prevs], dtype=torch.bool))
+            b.append("prev_norm", torch.tensor(prev_norms, dtype=torch.float32))
 
         out3 = model.generate(
             ["Hello world", "The capital of France is"],
@@ -115,7 +119,8 @@ def test_taps_vectorized_edit_switch_with_logits():
         )
         assert len(out3) == 2
         for o in out3:
-            # Step 0 had no previous state; steps 1..3 MUST have seen stage-1's prior tensor!
-            assert [bool(x.item()) for x in o.saves["seen_prev"]] == [False, True, True, True]
+            norms = [float(x.item()) for x in o.saves["prev_norm"]]
+            # Step 0 had no previous state (-1); steps 1..3 carried real non-zero stage-1 tensors!
+            assert norms[0] < 0.0 and all(v > 0.0 for v in norms[1:]), norms
     finally:
         model.clear_edits()

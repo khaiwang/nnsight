@@ -291,7 +291,7 @@ class PPInterleaver(VLLMInterleaver):
             elif kind == ERROR:
                 self.errors.setdefault(key, {})[provider] = payload
             elif kind == ROUND:
-                self.arrived[req] = max(self.arrived.get(req, 0) + 1, ordinal)
+                self.arrived[req] = max(self.arrived.get(req, 0), ordinal)
             if forward and (not last or stage > 0):
                 self.relayed.append((kind, stage, req, ordinal, provider, _clone(payload)))
 

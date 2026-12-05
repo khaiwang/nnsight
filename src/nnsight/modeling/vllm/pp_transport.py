@@ -3,11 +3,11 @@
 A value a block reads on one stage reaches the others on the transfers vLLM
 already makes every step. Forward, it rides the tensor dictionary each stage
 hands the next (`pack` puts a step's entries into that dictionary, `unpack`
-takes them out before vLLM sees it). Backward, from the last stage to the
-earlier ones, it rides the broadcast the last stage makes right after sampling,
-where vLLM returns the sampled tokens the same way. Either way an entry exists
-for one step and arrives with that step, so nothing is waited for: a value that
-is not in the step's payload was not served, and the block is told so at once.
+takes them out before vLLM sees it). Backward, from the last stage to earlier
+ones that declared themselves in `WAITERS` during the step's forward, it rides
+point-to-point `BACKWARD` messages over `Link`'s existing gloo threads after
+sampling; stages with no live worker parked on a later stage skip the exchange
+completely so vLLM's pipeline microbatches overlap freely.
 
 Parameter and state reads are the one traffic a step cannot carry: a block
 asks for them in the middle of a forward and needs the answer to go on. `Link`
@@ -271,11 +271,16 @@ class Link:
             pass
 
     def _send_next(self, peer: int) -> bool:
-        envelope = self._out[peer].get()
-        header, blob = encode(envelope)
+        item = self._out[peer].get()
+        if isinstance(item, tuple):
+            header, blob = item
+            dist.send(header, group=self.group, group_dst=peer, tag=_TAG)
+            dist.send(blob, group=self.group, group_dst=peer, tag=_TAG)
+            return False
+        header, blob = encode(item)
         dist.send(header, group=self.group, group_dst=peer, tag=_TAG)
         dist.send(blob, group=self.group, group_dst=peer, tag=_TAG)
-        return envelope["kind"] == STOP
+        return item["kind"] == STOP
 
     def _recv_loop(self, peer: int) -> None:
         while not self._recv_next(peer):
@@ -356,9 +361,13 @@ class Link:
             raise RemoteError(f"stage {peer} could not answer {provider!r}: {value}")
         return value
 
-    def send_backward(self, peer: int, entries: list[tuple]) -> None:
-        """Send a step's host-side backward entries to ``peer`` asynchronously."""
-        self._out[peer].put({"kind": BACKWARD, "entries": entries})
+    def send_backward(self, peers: int | list[int], entries: list[tuple]) -> None:
+        """Encode a step's host-side backward entries once on the caller's thread
+        (so serialization errors surface immediately) and enqueue to ``peers``."""
+        encoded = encode({"kind": BACKWARD, "entries": entries})
+        targets = [peers] if isinstance(peers, int) else peers
+        for peer in targets:
+            self._out[peer].put(encoded)
 
     def recv_backward(
         self,
@@ -366,13 +375,17 @@ class Link:
         device: Optional[torch.device] = None,
         timeout: Optional[float] = None,
     ) -> list[tuple]:
-        """Receive the next step's backward entries sent by ``peer``."""
-        wait = self.timeout if timeout is None else timeout
+        """Receive the next step's backward entries sent by ``peer``.
+
+        Waits without a deadline when ``timeout`` is ``None`` (matching the old
+        blocking ``broadcast_tensor_dict`` so a slow last-stage step does not
+        kill the engine or desync the per-peer FIFO queue).
+        """
         try:
-            entries = self._backward[peer].get(timeout=wait)
+            entries = self._backward[peer].get() if timeout is None else self._backward[peer].get(timeout=timeout)
         except queue.Empty:
             raise RemoteError(
-                f"stage {self.rank} waited {wait:.0f}s for backward values from stage {peer}"
+                f"stage {self.rank} waited {timeout:.0f}s for backward values from stage {peer}"
             ) from None
         if device is not None:
             entries = tree_map(lambda t: t.to(device) if isinstance(t, torch.Tensor) else t, entries)
