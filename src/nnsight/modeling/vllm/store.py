@@ -4,9 +4,8 @@ A value kept with ``.save()`` stays on the GPU until its request finishes and
 then returns to the client in the collect reply, which the engine waits on.
 That suits values a trace computes with; it does not suit exporting every
 token of many layers. `export` copies a tensor to pinned host memory where the
-block reads it, hands it to a writer thread, and returns a small record of
-where the bytes will be, so nothing is held on the GPU and the reply carries
-no tensor::
+block reads it, hands it to a writer, and returns a small record of where the
+bytes will be, so nothing is held on the GPU and the reply carries no tensor::
 
     from nnsight.modeling.vllm.store import export, read
 
@@ -23,59 +22,104 @@ are written as one: `export` parks the block as a module call does
 every request, which go through the stages below once (`Store.put_batch`).
 Each request's record points at its own rows of that write.
 
-The stages follow DMI-Lib (arXiv 2605.11093): a copy on the device, an
-asynchronous transfer to pinned host memory, and a writer. The device side
-here is the allocator's own pool under a byte budget in place of a ring.
+On GPU workers, `Store` runs direct-I/O file writes and ``fsync`` inside a
+standalone stdlib writer subprocess over a NUMA-local, CUDA-pinned POSIX shared
+memory ring, issuing asynchronous ``cudaMemcpyAsync`` transfers on a dedicated
+copy stream with zero background Python threads inside the vLLM worker process.
+That eliminates Python GIL and syscall contention across lockstep TP all-reduce
+barriers while preserving full three-stage pipeline overlap.
 """
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import math
+import mmap
 import os
+import select
+import subprocess
+import sys
+import tempfile
 import threading
+import weakref
 from collections import deque
 from typing import Any, Callable, Optional
 
 import torch
+
+from ._store_writer import (
+    ShardFileWriter,
+    bind_cpus as _bind_cpus,
+    parse_cpulist as _parse_cpulist,
+    recv_msg as _recv_msg,
+    send_msg as _send_msg,
+)
 
 #: Directory the workers write to. Set by ``VLLM(..., export_dir=...)`` before
 #: the engine starts; the worker processes inherit it.
 EXPORT_DIR = "NNSIGHT_VLLM_EXPORT_DIR"
 #: Bytes of pinned host memory between the copy and the writer (default 4 GiB).
 EXPORT_BUFFER = "NNSIGHT_VLLM_EXPORT_BUFFER"
-
 #: Bytes of device memory that may hold tensors waiting for their copy (default 2 GiB).
 EXPORT_STAGING = "NNSIGHT_VLLM_EXPORT_STAGING"
-
-#: Parallel shard files / writer threads per worker (default: 4-8 matched to RAID-0 NVMe).
+#: Parallel shard files / writer threads per worker (default: sized to NVMe array).
 EXPORT_SHARDS = "NNSIGHT_VLLM_EXPORT_SHARDS"
+#: Set to "0" to force the in-process writer thread instead of the standalone OS writer.
+EXPORT_STANDALONE = "NNSIGHT_VLLM_EXPORT_STANDALONE"
 
 # Direct I/O needs the memory address, the length and the file offset of every
 # write to be multiples of the device's block size.
 _BLOCK = 4096
+_WRITER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_store_writer.py")
+_cudart: Any = None
 
 
-def _open_export_file(path: str) -> int:
+def _get_cudart() -> Any:
+    global _cudart
+    if _cudart is None:
+        lib = ctypes.CDLL("libcudart.so")
+        lib.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+        lib.cudaHostRegister.restype = ctypes.c_int
+        lib.cudaHostUnregister.argtypes = [ctypes.c_void_p]
+        lib.cudaHostUnregister.restype = ctypes.c_int
+        lib.cudaMemcpyAsync.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        lib.cudaMemcpyAsync.restype = ctypes.c_int
+        _cudart = lib
+    return _cudart
+
+
+def _cuda_host_register(ptr: int, size: int) -> None:
+    rc = _get_cudart().cudaHostRegister(ctypes.c_void_p(ptr), ctypes.c_size_t(size), 0)
+    if rc != 0:
+        raise RuntimeError(f"cudaHostRegister failed with error code {rc}")
+
+
+def _cuda_host_unregister(ptr: int) -> None:
     try:
-        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o644)
-    except OSError:
-        # A filesystem without direct I/O (tmpfs): through the page cache.
-        return os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+        _get_cudart().cudaHostUnregister(ctypes.c_void_p(ptr))
+    except Exception:
+        pass
 
 
-def _parse_cpulist(spec: str) -> set[int]:
-    cpus: set[int] = set()
-    for part in spec.strip().split(","):
-        if not part:
-            continue
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            cpus.update(range(int(lo), int(hi) + 1))
-        else:
-            cpus.add(int(part))
-    return cpus
+def _d2h_async(dst_ptr: int, src_ptr: int, nbytes: int, stream: torch.cuda.Stream) -> None:
+    # cudaMemcpyDeviceToHost == 2
+    rc = _get_cudart().cudaMemcpyAsync(
+        ctypes.c_void_p(dst_ptr),
+        ctypes.c_void_p(src_ptr),
+        ctypes.c_size_t(nbytes),
+        2,
+        ctypes.c_void_p(stream.cuda_stream),
+    )
+    if rc != 0:
+        raise RuntimeError(f"cudaMemcpyAsync failed with error code {rc}")
 
 
 def _gpu_numa_cpus() -> Optional[set[int]]:
@@ -102,29 +146,37 @@ def _gpu_numa_cpus() -> Optional[set[int]]:
         return None
 
 
-def _bind_cpus(cpus: Optional[set[int]]) -> None:
-    if cpus and hasattr(os, "sched_setaffinity"):
-        try:
-            os.sched_setaffinity(0, cpus)
-        except OSError:
-            pass
+def _aligned_existing_size(path: str) -> int:
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return 0
+    return -(-size // _BLOCK) * _BLOCK
+
+
+def _close_store_ref(ref: weakref.ref) -> None:
+    store = ref()
+    if store is not None:
+        store.close()
 
 
 class Store:
     """One process's append-only export store (1 or more parallel shard files).
 
-    Three stages, each bounded, so a slow stage slows the one before it
-    instead of growing memory:
+    Three bounded stages:
 
-    1. `put` copies the tensor on its own device (a kernel the forward does
-       not wait for), reserves a region of a pinned host ring and a shard
-       file offset, and returns.
-    2. A drain thread copies each staged tensor to its region on a stream of
-       its own, so the forward's stream never carries the transfer.
-    3. ``shards`` writer threads write the ring's regions to ``shards``
-       independent files in parallel with direct I/O where the filesystem
-       supports it, saturating multi-NVMe RAID arrays without per-inode
-       ``i_rwsem`` serialization.
+    1. ``put_batch`` clones CUDA tensors on the forward stream, reserves a slot
+       in a NUMA-local pinned host ring and a shard file offset, and enqueues an
+       asynchronous ``cudaMemcpyAsync`` onto a dedicated copy stream.
+    2. Completed D2H copies are reaped non-blockingly via ``Event.query()`` on
+       subsequent ``put_batch`` calls (and synchronized in ``flush()``), freeing
+       GPU staging memory and handing ready ring slots to the writer.
+    3. When ``standalone=True`` (the default on CUDA), a separate stdlib OS
+       writer process executes ``O_DIRECT`` ``os.pwrite``, ``.idx`` writes, and
+       parallel ``os.fsync`` directly out of the shared-memory ring with zero
+       worker-process Python threads or GIL contention. When ``standalone=False``
+       (default for CPU-only unit tests), the same ``ShardFileWriter`` runs
+       in-process.
     """
 
     def __init__(
@@ -133,6 +185,7 @@ class Store:
         capacity: int = 4 << 30,
         staging: int = 2 << 30,
         shards: int = 1,
+        standalone: Optional[bool] = None,
     ) -> None:
         os.makedirs(directory, exist_ok=True)
         self.shards = max(1, int(shards))
@@ -142,53 +195,135 @@ class Store:
         else:
             self.paths = [os.path.join(directory, f"{pid}.{i}.bin") for i in range(self.shards)]
         self.path = self.paths[0]
-        self.files = [_open_export_file(path) for path in self.paths]
-        self.file = self.files[0]
-        self.offsets = [-(-os.fstat(fd).st_size // _BLOCK) * _BLOCK for fd in self.files]
-        # One line per tensor, appended once its bytes are written: what the
-        # file holds is what the index lists, whatever happened to the process.
-        self.indices = [open(path.removesuffix(".bin") + ".idx", "a") for path in self.paths]
-        self.index = self.indices[0]
+        self.offsets = [_aligned_existing_size(path) for path in self.paths]
         self.capacity = capacity // _BLOCK * _BLOCK
-        self.stream = None
-        self._numa_cpus = _gpu_numa_cpus() if torch.cuda.is_available() else None
-        if torch.cuda.is_available():
+        self.staging = staging
+        self.staged_bytes = 0
+        self.head = 0
+        self.next_shard = 0
+        self._seq = 0
+        self._closed = False
+        self._cuda = torch.cuda.is_available()
+        self._numa_cpus = _gpu_numa_cpus() if self._cuda else None
+        if standalone is None:
+            standalone = self._cuda and os.environ.get(EXPORT_STANDALONE, "1") != "0"
+        self.standalone = bool(standalone)
+
+        # Ring slots not yet written/reclaimed, oldest first:
+        # [start, room, seq, written]
+        self.pending: deque[list] = deque()
+        self._pending_by_seq: dict[int, list] = {}
+        # CUDA D2H copies still in flight: (seq, event, gpu_copy, nbytes, write_msg)
+        self._inflight: deque[tuple[int, Any, torch.Tensor, int, tuple]] = deque()
+
+        self._mem_fd: Optional[int] = None
+        self._mmap: Optional[mmap.mmap] = None
+        self._pinned_ptr: Optional[int] = None
+        self._base_ptr: int = 0
+        self._proc: Optional[subprocess.Popen] = None
+        self._cmd_fd: Optional[int] = None
+        self._ack_fd: Optional[int] = None
+        self._inproc_writer: Optional[ShardFileWriter] = None
+        self.stream: Optional[torch.cuda.Stream] = None
+        self.changed = threading.Condition()
+        self.error: Optional[BaseException] = None
+
+        if self.standalone:
+            self._init_standalone()
+        else:
+            self._init_inprocess()
+        atexit.register(_close_store_ref, weakref.ref(self))
+
+    def _init_standalone(self) -> None:
+        alloc_size = max(self.capacity, _BLOCK)
+        prev_aff = os.sched_getaffinity(0) if self._numa_cpus else None
+        _bind_cpus(self._numa_cpus)
+        try:
+            # Anonymous shared memory fd: zero /dev/shm paths, zero resource_tracker
+            # warnings, and kernel-guaranteed reclamation even on SIGKILL.
+            if hasattr(os, "memfd_create"):
+                self._mem_fd = os.memfd_create("nnsight_export_ring")
+            else:
+                tmp = tempfile.TemporaryFile()
+                self._mem_fd = os.dup(tmp.fileno())
+                tmp.close()
+            os.ftruncate(self._mem_fd, alloc_size)
+            self._mmap = mmap.mmap(self._mem_fd, alloc_size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            # Fault shared pages on the GPU's local NUMA node before CUDA pinning.
+            self.arena = torch.frombuffer(self._mmap, dtype=torch.uint8)[:alloc_size]
+            self.arena.zero_()
+            self._base_ptr = self.arena.data_ptr()
+            if self._cuda:
+                _cuda_host_register(self._base_ptr, alloc_size)
+                self._pinned_ptr = self._base_ptr
+                self.stream = torch.cuda.Stream()
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            _bind_cpus(prev_aff)
+
+        self.bytes = memoryview(self._mmap)[:alloc_size]
+        try:
+            self._proc = subprocess.Popen(
+                [sys.executable, _WRITER_SCRIPT],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                pass_fds=(self._mem_fd,),
+                close_fds=True,
+            )
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            self._cmd_fd = self._proc.stdin.fileno()
+            self._ack_fd = self._proc.stdout.fileno()
+            _send_msg(self._cmd_fd, ("INIT", self._mem_fd, alloc_size, self.paths, self._numa_cpus))
+            reply = _recv_msg(self._ack_fd)
+            if not reply or reply[0] != "READY":
+                raise RuntimeError(f"export writer failed to initialize: {reply!r}")
+        except BaseException:
+            self.close()
+            raise
+
+    def _init_inprocess(self) -> None:
+        if self._cuda:
             prev_aff = os.sched_getaffinity(0) if self._numa_cpus else None
             _bind_cpus(self._numa_cpus)
             try:
-                # Allocate and fault pages directly on the GPU's local NUMA node so
-                # PCIe D2H and O_DIRECT DMA never cross sockets.
-                self.arena = torch.empty(self.capacity, dtype=torch.uint8, pin_memory=True)
+                self.arena = torch.empty(max(self.capacity, _BLOCK), dtype=torch.uint8, pin_memory=True)
                 self.arena.zero_()
             finally:
                 _bind_cpus(prev_aff)
             self.stream = torch.cuda.Stream()
         else:
-            raw = torch.empty(self.capacity + _BLOCK, dtype=torch.uint8)
+            alloc = max(self.capacity, _BLOCK)
+            raw = torch.empty(alloc + _BLOCK, dtype=torch.uint8)
             pad = (-raw.data_ptr()) % _BLOCK
-            self.arena = raw[pad : pad + self.capacity]
+            self.arena = raw[pad : pad + alloc]
             self._arena_backing = raw
+        self._base_ptr = self.arena.data_ptr()
         self.bytes = memoryview(self.arena.numpy())
-        self.head = 0
-        self.next_shard = 0
-        # Regions not yet reclaimed from the ring, oldest first:
-        # [start, room, file offset, copied, records, shard, written].
-        self.pending: deque[list] = deque()
-        # Per-shard write queues preserving offset order within each file.
-        self.shard_queues: list[deque[list]] = [deque() for _ in range(self.shards)]
-        # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
-        self.staged: deque[tuple] = deque()
-        self.staging, self.staged_bytes = staging, 0
-        self.changed = threading.Condition()
-        self.error: Optional[BaseException] = None
-        threading.Thread(target=self._guard, args=(self._drain,), daemon=True, name="nnsight-export_drain").start()
-        for shard in range(self.shards):
-            threading.Thread(
-                target=self._guard,
-                args=(lambda s=shard: self._write(s),),
-                daemon=True,
-                name=f"nnsight-export_write_{shard}",
-            ).start()
+        self._inproc_writer = ShardFileWriter(
+            self.paths,
+            self.bytes,
+            numa_cpus=self._numa_cpus,
+            on_done=self._mark_done_inproc,
+            on_error=self._mark_error_inproc,
+        )
+
+    def _mark_done_inproc(self, seqs: list[int]) -> None:
+        with self.changed:
+            for seq in seqs:
+                entry = self._pending_by_seq.pop(seq, None)
+                if entry is not None:
+                    entry[3] = True
+            while self.pending and self.pending[0][3]:
+                self.pending.popleft()
+            self.changed.notify_all()
+
+    def _mark_error_inproc(self, exc: BaseException) -> None:
+        with self.changed:
+            if self.error is None:
+                self.error = exc
+            self.changed.notify_all()
 
     @property
     def offset(self) -> int:
@@ -197,6 +332,10 @@ class Store:
     @offset.setter
     def offset(self, value: int) -> None:
         self.offsets[0] = value
+
+    def _check_error(self) -> None:
+        if self.error is not None:
+            raise RuntimeError("the export store failed") from self.error
 
     def _reserve(self, room: int) -> Optional[int]:
         """Where ``room`` bytes fit in the ring now, or ``None`` while they do not."""
@@ -209,12 +348,91 @@ class Store:
             return 0 if room <= tail else None
         return self.head if self.head + room <= tail else None
 
-    def _wait(self, ready) -> None:
-        """Wait, holding `changed`, until ``ready()`` or a stage has failed."""
-        while not ready() and self.error is None:
-            self.changed.wait()
-        if self.error is not None:
-            raise RuntimeError("the export store failed") from self.error
+    def _handle_ack(self, msg: Any) -> str:
+        if msg is None:
+            err = RuntimeError("the export store writer process exited unexpectedly")
+            self.error = err
+            raise err
+        op = msg[0]
+        if op == "DONE":
+            for seq in msg[1]:
+                entry = self._pending_by_seq.pop(seq, None)
+                if entry is not None:
+                    entry[3] = True
+            while self.pending and self.pending[0][3]:
+                self.pending.popleft()
+            return "DONE"
+        if op == "FLUSHED":
+            return "FLUSHED"
+        if op == "ERROR":
+            err = RuntimeError(f"the export store failed: {msg[1]}")
+            self.error = err
+            raise err
+        raise RuntimeError(f"unexpected export writer message: {msg!r}")
+
+    def _reap_acks(self, block: bool = False) -> None:
+        self._check_error()
+        if not self.standalone:
+            return
+        assert self._ack_fd is not None
+        if block:
+            self._handle_ack(_recv_msg(self._ack_fd))
+        while select.select([self._ack_fd], [], [], 0.0)[0]:
+            self._handle_ack(_recv_msg(self._ack_fd))
+
+    def _submit_write(self, write_msg: tuple) -> None:
+        if self.standalone:
+            assert self._cmd_fd is not None
+            _send_msg(self._cmd_fd, write_msg)
+        else:
+            assert self._inproc_writer is not None
+            _, seq, start, room, offset, shard, recs = write_msg
+            self._inproc_writer.submit(seq, start, room, offset, shard, recs)
+
+    def _reap_inflight(self, block_one: bool = False, block_all: bool = False) -> None:
+        while self._inflight:
+            seq, ev, copy, size, write_msg = self._inflight[0]
+            if block_all or block_one:
+                ev.synchronize()
+                block_one = False
+            elif not ev.query():
+                break
+            self._inflight.popleft()
+            del copy
+            self.staged_bytes -= size
+            self._submit_write(write_msg)
+
+    def _reserve_blocking(self, room: int) -> int:
+        if self.standalone:
+            while True:
+                self._reap_inflight(block_one=False)
+                self._reap_acks(block=False)
+                start = self._reserve(room)
+                if start is not None:
+                    return start
+                # If the oldest pending slot is still waiting on D2H, finish one D2H
+                # so the writer can receive and drain it; otherwise wait for one ack.
+                if self._inflight and self.pending and self._inflight[0][0] == self.pending[0][2]:
+                    self._reap_inflight(block_one=True)
+                else:
+                    self._reap_acks(block=True)
+        else:
+            while True:
+                self._reap_inflight(block_one=False)
+                with self.changed:
+                    self._check_error()
+                    start = self._reserve(room)
+                    if start is not None:
+                        return start
+                    need_d2h = bool(self._inflight and self.pending and self._inflight[0][0] == self.pending[0][2])
+                    if not need_d2h:
+                        self.changed.wait()
+                if need_d2h:
+                    self._reap_inflight(block_one=True)
+
+    def _region(self, start: int, tensor: torch.Tensor) -> torch.Tensor:
+        size = tensor.numel() * tensor.element_size()
+        return self.arena[start : start + size].view(tensor.dtype).view(tensor.shape)
 
     def put(self, tensor: torch.Tensor, **tags: Any) -> dict:
         """Take ``tensor``; return its record. ``tags`` go into the record and
@@ -228,14 +446,7 @@ class Store:
         _keys: Optional[list[Any]] = None,
         **tags: Any,
     ) -> list[dict]:
-        """Take several tensors laid end to end in ``packed``; return one record each.
-
-        ``shapes[i]`` is tensor ``i``'s shape, and its elements follow tensor
-        ``i - 1``'s in ``packed``'s row-major order. The whole of ``packed``
-        takes one region of the ring, one copy on the device, one transfer and
-        one write; each record points at its own tensor's bytes inside the
-        region, so `read` takes it like any other. ``tags`` go into every record.
-        """
+        """Take several tensors laid end to end in ``packed``; return one record each."""
         item = packed.element_size()
         size = packed.numel() * item
         room = max(-(-size // _BLOCK) * _BLOCK, _BLOCK)
@@ -244,142 +455,133 @@ class Store:
         dtype, counts = str(packed.dtype), [math.prod(shape) for shape in shapes]
         if sum(counts) != packed.numel():
             raise ValueError(f"shapes {shapes} hold {sum(counts)} elements and the tensor has {packed.numel()}")
-        with self.changed:
-            found: list = []
-            self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
-            shard = self.next_shard
-            self.next_shard = (shard + 1) % self.shards
-            path = self.paths[shard]
-            base_offset = self.offsets[shard]
-            records, offset = [], base_offset
-            for i, (shape, count) in enumerate(zip(shapes, counts)):
-                rec = {"file": path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags}
-                if _keys is not None:
-                    rec["key"] = _keys[i]
-                records.append(rec)
-                offset += count * item
-            entry = [found[-1], room, base_offset, False, records, shard, False]
+
+        start = self._reserve_blocking(room)
+        shard = self.next_shard
+        self.next_shard = (shard + 1) % self.shards
+        path = self.paths[shard]
+        base_offset = self.offsets[shard]
+        recs, offset = [], base_offset
+        for i, (shape, count) in enumerate(zip(shapes, counts)):
+            rec = {"file": path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags}
+            if _keys is not None:
+                rec["key"] = _keys[i]
+            recs.append(rec)
+            offset += count * item
+        seq = self._seq
+        self._seq += 1
+        entry = [start, room, seq, False]
+        if self.standalone:
             self.pending.append(entry)
-            self.shard_queues[shard].append(entry)
-            self.head = entry[0] + room
-            # The ring is reused, and a region is written whole: without this the
-            # bytes after the tensors would be an earlier request's.
-            self.arena[entry[0] + size : entry[0] + room].zero_()
-            self.offsets[shard] += room
-            if packed.is_cuda:
-                self._wait(lambda: self.staged_bytes == 0 or self.staged_bytes + size <= self.staging)
-                self.staged_bytes += size
-        if packed.is_cuda:
-            # Row-major, whatever ``packed``'s strides: the records' offsets count on it.
+            self._pending_by_seq[seq] = entry
+        else:
+            with self.changed:
+                self.pending.append(entry)
+                self._pending_by_seq[seq] = entry
+        self.head = start + room
+        self.offsets[shard] += room
+        # Zero padding bytes between tensors so reused ring slots never leak stale bytes.
+        if room > size:
+            self.arena[start + size : start + room].zero_()
+
+        write_msg = ("WRITE", seq, start, room, base_offset, shard, recs)
+        if packed.is_cuda and size > 0:
+            while self.staged_bytes > 0 and self.staged_bytes + size > self.staging:
+                self._reap_inflight(block_one=True)
+            # Contiguous row-major GPU copy on forward stream, then async D2H on copy stream.
             copy = packed.clone(memory_format=torch.contiguous_format)
-            done = torch.cuda.Event()
-            done.record()
-            with self.changed:
-                self.staged.append((entry, copy, done))
-                self.changed.notify_all()
-            return records
-        self._region(entry, packed).copy_(packed)
-        with self.changed:
-            entry[3] = True
-            self.changed.notify_all()
-        return records
+            ev_fwd = torch.cuda.Event()
+            ev_fwd.record()
+            assert self.stream is not None
+            self.stream.wait_event(ev_fwd)
+            _d2h_async(self._base_ptr + start, copy.data_ptr(), size, self.stream)
+            ev_done = torch.cuda.Event()
+            ev_done.record(self.stream)
+            self.staged_bytes += size
+            self._inflight.append((seq, ev_done, copy, size, write_msg))
+            return recs
 
-    def _region(self, entry: list, tensor: torch.Tensor) -> torch.Tensor:
-        size = tensor.numel() * tensor.element_size()
-        return self.arena[entry[0] : entry[0] + size].view(tensor.dtype).view(tensor.shape)
-
-    def _guard(self, stage) -> None:
-        try:
-            stage()
-        except BaseException as error:
-            with self.changed:
-                self.error = error
-                self.changed.notify_all()
-
-    def _drain(self) -> None:
-        _bind_cpus(self._numa_cpus)
-        while True:
-            with self.changed:
-                while not self.staged:
-                    self.changed.wait()
-                entry, copy, done = self.staged.popleft()
-            # The transfer waits for the device copy and runs on this stream,
-            # so nothing is queued on the forward's.
-            with torch.cuda.stream(self.stream):
-                done.wait(self.stream)
-                self._region(entry, copy).copy_(copy, non_blocking=True)
-            self.stream.synchronize()
-            size = copy.numel() * copy.element_size()
-            del copy
-            with self.changed:
-                entry[3] = True
-                self.staged_bytes -= size
-                self.changed.notify_all()
-
-    def _write(self, shard: int = 0) -> None:
-        _bind_cpus(self._numa_cpus)
-        queue = self.shard_queues[shard]
-        fd = self.files[shard]
-        index = self.indices[shard]
-        while True:
-            with self.changed:
-                while not (queue and queue[0][3]):
-                    self.changed.wait()
-                # Every copied region in this shard that is contiguous in both ring and file goes in one write.
-                start, room, offset, _, _, _, _ = queue[0]
-                count, end, file_end = 1, start + room, offset + room
-                while (
-                    count < len(queue)
-                    and queue[count][3]
-                    and queue[count][0] == end
-                    and queue[count][2] == file_end
-                ):
-                    end += queue[count][1]
-                    file_end += queue[count][1]
-                    count += 1
-            data = self.bytes[start:end]
-            while data:
-                written = os.pwrite(fd, data, offset)
-                data, offset = data[written:], offset + written
-            with self.changed:
-                for _ in range(count):
-                    entry = queue.popleft()
-                    entry[6] = True
-                    for record in entry[4]:
-                        index.write(json.dumps(record) + "\n")
-                while self.pending and self.pending[0][6]:
-                    self.pending.popleft()
-                self.changed.notify_all()
+        if size > 0:
+            self._region(start, packed).copy_(packed)
+        self._submit_write(write_msg)
+        return recs
 
     def flush(self) -> None:
-        """Return once every tensor handed to `put` is in the file(s)."""
-        with self.changed:
-            self._wait(lambda: not self.pending)
-            for index in self.indices:
-                index.flush()
-        if self.shards == 1:
-            os.fsync(self.files[0])
-            os.fsync(self.indices[0].fileno())
+        """Return once every tensor handed to ``put`` is durably in the file(s)."""
+        self._reap_inflight(block_all=True)
+        if self.standalone:
+            self._check_error()
+            assert self._cmd_fd is not None and self._ack_fd is not None
+            _send_msg(self._cmd_fd, ("FLUSH",))
+            while True:
+                op = self._handle_ack(_recv_msg(self._ack_fd))
+                if op == "FLUSHED":
+                    break
+        else:
+            assert self._inproc_writer is not None
+            self._inproc_writer.flush()
+            with self.changed:
+                self._check_error()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if self._closed:
             return
-        errors: list[BaseException] = []
-
-        def _sync(fd: int, idx_fd: int) -> None:
+        self._closed = True
+        if self._proc is not None:
             try:
-                os.fsync(fd)
-                os.fsync(idx_fd)
-            except BaseException as exc:
-                errors.append(exc)
-
-        threads = [
-            threading.Thread(target=_sync, args=(fd, idx.fileno()))
-            for fd, idx in zip(self.files, self.indices)
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if errors:
-            raise errors[0]
+                if self._cmd_fd is not None:
+                    _send_msg(self._cmd_fd, ("CLOSE",))
+            except OSError:
+                pass
+            if self._proc.stdin is not None:
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    pass
+            if self._proc.stdout is not None:
+                try:
+                    self._proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                self._proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+            self._proc = None
+            self._cmd_fd = None
+            self._ack_fd = None
+        if self._inproc_writer is not None:
+            self._inproc_writer.close()
+            self._inproc_writer = None
+        if self._pinned_ptr is not None:
+            _cuda_host_unregister(self._pinned_ptr)
+            self._pinned_ptr = None
+        if hasattr(self, "arena"):
+            del self.arena
+        if hasattr(self, "bytes"):
+            try:
+                self.bytes.release()
+            except Exception:
+                pass
+        if self._mmap is not None:
+            try:
+                self._mmap.close()
+            except Exception:
+                pass
+            self._mmap = None
+        if self._mem_fd is not None:
+            try:
+                os.close(self._mem_fd)
+            except OSError:
+                pass
+            self._mem_fd = None
 
 
 _store: Optional[Store] = None
@@ -462,7 +664,7 @@ class Exports:
     `_run` the rows of every worker exporting at this point of the step as one
     tensor and each worker's row count, and resumes each worker with its item
     of the list returned. Every tensor-parallel rank's workers park on the
-    call, so the ranks' workers stay in step; `put` writes on the first rank.
+    call, so the ranks' workers stay in step; `put` writes on the owning rank.
     """
 
     def __init__(self) -> None:
@@ -478,18 +680,7 @@ EXPORTS = Exports()
 
 
 def export(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
-    """Write ``tensor`` to this worker's export file; return where it is, for `read`.
-
-    Called inside a trace on an engine built with ``export_dir``. ``tags`` go
-    into the record. Under tensor parallelism only the first rank writes, and
-    the others return ``None`` (see `put`).
-
-    On an engine with a coalescer (the default; see ``coalesce.COALESCE``) the
-    block parks here until the other requests of the step have run as far, and
-    the tensors they export at this point, when they agree in dtype and in the
-    shape of a row, are written as one (`Store.put_batch`). The record returned
-    is this request's own either way.
-    """
+    """Write ``tensor`` to this worker's export file; return where it is, for `read`."""
     from ...intervention.interleaver import Mediator
     from .vectorized import Value, exported
 
@@ -516,12 +707,7 @@ def write(tensor: torch.Tensor, **tags: Any) -> Optional[dict]:
 
 
 def export_value(value: Any, export: Callable[..., Optional[dict]] = export, **tags: Any) -> Any:
-    """`export` for what a module returns: a tensor, or a tuple or list of tensors.
-
-    A sequence gives one record per tensor, each tagged with its position
-    (``leaf``), so a read by name returns them in order. ``export`` is what
-    writes each tensor: `export`, or `write` to keep it out of the coalescer.
-    """
+    """`export` for what a module returns: a tensor, or a tuple or list of tensors."""
     from .vectorized import Value
 
     tensor = (torch.Tensor, Value)  # a vectorized edit's value stands for one request's tensor
@@ -548,15 +734,9 @@ def records(path: str) -> list[dict]:
 
 
 def find(key: list, directory: Optional[str] = None) -> list[dict]:
-    """The records written under ``key``, in the order of their tensors.
-
-    ``directory`` is the engine's ``export_dir`` (the default is the one this
-    process's engine was built with). A record is in an index once its bytes
-    are in the file, so this is for after ``export_flush``.
-    """
+    """The records written under ``key``, in the order of their tensors."""
     directory = directory or os.environ[EXPORT_DIR]
     found = []
-    # ponytail: reads every index file per call; keep a key -> record map per directory if reads of many handles get slow.
     for name in os.listdir(directory):
         if name.endswith(".idx"):
             found += [record for record in records(os.path.join(directory, name.removesuffix(".idx"))) if record.get("key") == key]
@@ -566,12 +746,7 @@ def find(key: list, directory: Optional[str] = None) -> list[dict]:
 
 
 def read(where: dict, directory: Optional[str] = None) -> Any:
-    """The tensor an `export` record points at, read from its file.
-
-    ``where`` is a record, or the handle ``module.export()`` returns under
-    pipeline parallelism, which names the records by ``key``: that gives the
-    tensor, or the list of tensors when the exported value was a sequence.
-    """
+    """The tensor an `export` record points at, read from its file."""
     if "file" not in where:
         found = find(where["key"], directory or where.get("dir"))
         if "rows" in where:  # one request's rows of a batched edit's write (`BatchContext.export`)
