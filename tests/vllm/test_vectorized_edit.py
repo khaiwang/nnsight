@@ -825,3 +825,23 @@ def test_rows_of_a_cached_prefix_come_from_the_request_that_computed_it(monkeypa
     third = run("third", list(range(200, 210)), cached=8)
     assert third["error"]["type_name"] == "NeedsWholePrompt" and "`acts`" in third["error"]["message"]
     assert third["saves"]["last"].shape == (D,)  # a last-token value is always computed
+
+
+def test_rows_an_export_wrote_are_kept_as_records_narrowed_to_each_block():
+    from nnsight.modeling.vllm.prefix_store import PrefixStore
+    from nnsight.modeling.vllm.vectorized import Rows, joined, plain
+
+    def record(offset, rows):  # float32 rows of width 3: 12 bytes each
+        return {"file": "exports.bin", "offset": offset, "shape": [rows, 3], "dtype": "torch.float32"}
+
+    store, tokens = PrefixStore(block=4), list(range(10))
+    # A prompt that ran in two pieces of 6 and 4 tokens, each written at its own place in the file.
+    store.put(("edit", "acts", ("edit",)), tokens, 10, Rows([record(1000, 6), record(5000, 4)]))
+    seed = store.get(("edit", "acts", ("edit",)), tokens[:8] + [77, 78], 8)
+    assert seed.pieces == [record(1000, 4), record(1000 + 4 * 12, 2), record(5000, 2)]
+    # Joined with the two tokens the second request ran itself.
+    assert plain(joined(seed, Rows([record(9000, 2)])))["parts"][-1] == record(9000, 2)
+    # A pipeline stage's record names the write by key and a row range.
+    by_key = PrefixStore(block=4)
+    by_key.put(("edit", "acts", ("edit",)), tokens, 8, Rows([{"key": "w1", "rows": [30, 8]}]))
+    assert by_key.get(("edit", "acts", ("edit",)), tokens, 8).pieces == [{"key": "w1", "rows": [30, 4]}, {"key": "w1", "rows": [34, 4]}]

@@ -43,7 +43,7 @@ from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batched import BatchContext, GroupMediator, span_of
 from ..prefix_store import PrefixStore
-from ..vectorized import NeedsWholePrompt, VectorMediator, has_rows, joined, plain, split, tensor_rows
+from ..vectorized import NeedsWholePrompt, VectorMediator, has_rows, joined, plain, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -719,15 +719,14 @@ class Requests:
                     before, after = progress
                     scope = (group.registration, name, tuple(sorted([*request.groups, *request.copies])))
                     seed = self.store.get(scope, request.tokens, before) if before and name not in shelf["seeded"] else None
-                    if not tensor_rows(part) or (before and name not in shelf["seeded"] and seed is None):
+                    if before and name not in shelf["seeded"] and seed is None:
                         shelf["error"] = shelf["error"] or capture_exception(
                             NeedsWholePrompt(
                                 f"`{name}` holds a value for every token of a request, on an engine with prefix "
                                 "caching: the tokens of a cached prefix never run, and their rows are "
-                                + ("kept only for values saved as tensors, not for exports. " if not tensor_rows(part) else
-                                   f"not among the ones kept for this prompt's first {before} tokens "
-                                   "(a prefix that reaches into generated tokens is not kept). ")
-                                + "This edit needs whole prompts: install it with model.edit(vectorized=True, cache=False)."
+                                f"not among the ones kept for this prompt's first {before} tokens "
+                                "(a prefix that reaches into generated tokens is not kept). "
+                                "This edit needs whole prompts: install it with model.edit(vectorized=True, cache=False)."
                             )
                         )
                         continue

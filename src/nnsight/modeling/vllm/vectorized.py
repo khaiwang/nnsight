@@ -685,13 +685,13 @@ def has_rows(value: Any) -> bool:
     return isinstance(value, Rows)
 
 
-def tensor_rows(value: Any) -> bool:
-    """Whether every per-token value in a request's part is held as tensors (not as export records)."""
-    if isinstance(value, (list, tuple)):
-        return all(tensor_rows(item) for item in value)
-    if isinstance(value, dict):
-        return all(tensor_rows(item) for item in value.values())
-    return not isinstance(value, Rows) or all(isinstance(piece, torch.Tensor) for piece in value.pieces)
+def _record_rows(record: dict, start: int, stop: int) -> dict:
+    """An export record for rows ``start:stop`` of the rows ``record`` points at (see `Handles.records`)."""
+    if "file" not in record:
+        return {**record, "rows": [record["rows"][0] + start, stop - start]}
+    shape = record["shape"]
+    row = math.prod(shape[1:]) * torch.empty(0, dtype=getattr(torch, record["dtype"].removeprefix("torch."))).element_size()
+    return {**record, "offset": record["offset"] + start * row, "shape": [stop - start, *shape[1:]]}
 
 
 def cut(value: Any, start: int, stop: int) -> Any:
@@ -699,10 +699,22 @@ def cut(value: Any, start: int, stop: int) -> Any:
 
     The shape of the part is kept, so that `joined` lines the rows up with a
     later part's; what is not per-token is left out (`joined` takes it from
-    the later part).
+    the later part). Rows held as tensors are copied; rows an export wrote stay
+    where they are, and the records are narrowed to point at them.
     """
     if isinstance(value, Rows):
-        return Rows([torch.cat(value.pieces)[start:stop].clone()])
+        if isinstance(value.pieces[0], torch.Tensor):
+            return Rows([torch.cat(value.pieces)[start:stop].clone()])
+        out, first = [], 0
+        for record in value.pieces:
+            if record is None:  # a tensor-parallel rank that does not write
+                return Rows([None])
+            length = record["rows"][1] if "file" not in record else record["shape"][0]
+            low, high = max(start, first), min(stop, first + length)
+            if low < high:
+                out.append(_record_rows(record, low - first, high - first))
+            first += length
+        return Rows(out)
     if isinstance(value, (list, tuple)):
         return type(value)(cut(item, start, stop) for item in value)
     if isinstance(value, dict):
