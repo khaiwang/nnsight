@@ -30,6 +30,7 @@ here is the allocator's own pool under a byte budget in place of a ring.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
@@ -62,6 +63,51 @@ def _open_export_file(path: str) -> int:
     except OSError:
         # A filesystem without direct I/O (tmpfs): through the page cache.
         return os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+
+
+def _parse_cpulist(spec: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _gpu_numa_cpus() -> Optional[set[int]]:
+    """CPUs on the current CUDA device's PCIe NUMA node, intersected with allowed CPUs."""
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    try:
+        dev = torch.cuda.current_device()
+        cudart = ctypes.CDLL("libcudart.so")
+        buf = ctypes.create_string_buffer(32)
+        if cudart.cudaDeviceGetPCIBusId(buf, 32, dev) != 0:
+            return None
+        bdf = buf.value.decode().lower()
+        with open(f"/sys/bus/pci/devices/{bdf}/numa_node") as f:
+            node = int(f.read().strip())
+        if node < 0:
+            return None
+        with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+            local = _parse_cpulist(f.read())
+        allowed = os.sched_getaffinity(0)
+        usable = local & allowed
+        return usable or None
+    except Exception:
+        return None
+
+
+def _bind_cpus(cpus: Optional[set[int]]) -> None:
+    if cpus and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(0, cpus)
+        except OSError:
+            pass
 
 
 class Store:
@@ -105,8 +151,17 @@ class Store:
         self.index = self.indices[0]
         self.capacity = capacity // _BLOCK * _BLOCK
         self.stream = None
+        self._numa_cpus = _gpu_numa_cpus() if torch.cuda.is_available() else None
         if torch.cuda.is_available():
-            self.arena = torch.empty(self.capacity, dtype=torch.uint8).pin_memory()
+            prev_aff = os.sched_getaffinity(0) if self._numa_cpus else None
+            _bind_cpus(self._numa_cpus)
+            try:
+                # Allocate and fault pages directly on the GPU's local NUMA node so
+                # PCIe D2H and O_DIRECT DMA never cross sockets.
+                self.arena = torch.empty(self.capacity, dtype=torch.uint8, pin_memory=True)
+                self.arena.zero_()
+            finally:
+                _bind_cpus(prev_aff)
             self.stream = torch.cuda.Stream()
         else:
             raw = torch.empty(self.capacity + _BLOCK, dtype=torch.uint8)
@@ -166,7 +221,13 @@ class Store:
         so into the index, which is how a record is found by name (see `find`)."""
         return self.put_batch(tensor, [list(tensor.shape)], **tags)[0]
 
-    def put_batch(self, packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[dict]:
+    def put_batch(
+        self,
+        packed: torch.Tensor,
+        shapes: list[list[int]],
+        _keys: Optional[list[Any]] = None,
+        **tags: Any,
+    ) -> list[dict]:
         """Take several tensors laid end to end in ``packed``; return one record each.
 
         ``shapes[i]`` is tensor ``i``'s shape, and its elements follow tensor
@@ -191,8 +252,11 @@ class Store:
             path = self.paths[shard]
             base_offset = self.offsets[shard]
             records, offset = [], base_offset
-            for shape, count in zip(shapes, counts):
-                records.append({"file": path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags})
+            for i, (shape, count) in enumerate(zip(shapes, counts)):
+                rec = {"file": path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags}
+                if _keys is not None:
+                    rec["key"] = _keys[i]
+                records.append(rec)
                 offset += count * item
             entry = [found[-1], room, base_offset, False, records, shard, False]
             self.pending.append(entry)
@@ -233,6 +297,7 @@ class Store:
                 self.changed.notify_all()
 
     def _drain(self) -> None:
+        _bind_cpus(self._numa_cpus)
         while True:
             with self.changed:
                 while not self.staged:
@@ -252,6 +317,7 @@ class Store:
                 self.changed.notify_all()
 
     def _write(self, shard: int = 0) -> None:
+        _bind_cpus(self._numa_cpus)
         queue = self.shard_queues[shard]
         fd = self.files[shard]
         index = self.indices[shard]
@@ -317,35 +383,75 @@ class Store:
 
 
 _store: Optional[Store] = None
+_put_seq: int = 0
+
+
+def _get_store(tp_size: int = 1) -> Store:
+    global _store
+    if _store is None:
+        tp_size = max(1, int(tp_size))
+        # Size shards per active stage so all TP ranks jointly saturate an 8-NVMe array,
+        # and split the default ring/staging budgets across TP ranks.
+        default_shards = max(1, min(8, 8 // tp_size))
+        default_buffer = max(1 << 30, (4 << 30) // tp_size)
+        default_staging = max(1 << 30, (2 << 30) // tp_size)
+        _store = Store(
+            os.environ[EXPORT_DIR],
+            int(os.environ.get(EXPORT_BUFFER, default_buffer)),
+            int(os.environ.get(EXPORT_STAGING, default_staging)),
+            shards=int(os.environ.get(EXPORT_SHARDS, default_shards)),
+        )
+    return _store
 
 
 def put(packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[Optional[dict]]:
-    """Write the tensors in ``packed`` to this worker's export file (`Store.put_batch`).
+    """Write the tensors in ``packed`` to a worker's export file (`Store.put_batch`).
 
-    Under tensor parallelism every rank runs the block and holds the whole
-    value, so only the first rank writes; the others return ``None`` for each
-    tensor, and the first rank's saves are the ones a trace returns.
+    Under tensor parallelism every rank runs the block in lockstep and holds the
+    same replicated value. Round-robin striping across TP ranks distributes PCIe
+    D2H transfers and direct I/O writes across all GPUs' links and NUMA nodes
+    with zero extra collectives; rank 0 returns key-based handles for writes
+    owned by peer TP ranks so ``read()`` resolves them across ``*.idx`` files.
     """
     from vllm.distributed.parallel_state import get_tp_group
 
-    if get_tp_group().rank_in_group != 0:
-        return [None] * len(shapes)
-    global _store
-    if _store is None:
-        try:
-            from vllm.distributed.parallel_state import get_pp_group
+    tp = get_tp_group()
+    tp_rank = tp.rank_in_group
+    tp_size = max(1, int(getattr(tp, "world_size", 1)))
 
-            pp_size = max(1, get_pp_group().world_size)
-        except Exception:
-            pp_size = 1
-        default_shards = min(8, max(4, 8 // pp_size))
-        _store = Store(
-            os.environ[EXPORT_DIR],
-            int(os.environ.get(EXPORT_BUFFER, 4 << 30)),
-            int(os.environ.get(EXPORT_STAGING, 2 << 30)),
-            shards=int(os.environ.get(EXPORT_SHARDS, default_shards)),
-        )
-    return _store.put_batch(packed, shapes, **tags)
+    if tp_size == 1:
+        if tp_rank != 0:
+            return [None] * len(shapes)
+        return _get_store(1).put_batch(packed, shapes, **tags)
+
+    global _put_seq
+    seq = _put_seq
+    _put_seq += 1
+    owner = seq % tp_size
+
+    if "key" in tags:
+        if tp_rank != owner:
+            return [None] * len(shapes)
+        return _get_store(tp_size).put_batch(packed, shapes, **tags)
+
+    try:
+        from vllm.distributed.parallel_state import get_pp_group
+
+        pp_rank = get_pp_group().rank_in_group
+    except Exception:
+        pp_rank = 0
+    keys = [["tp", pp_rank, seq]] if len(shapes) == 1 else [["tp", pp_rank, seq, i] for i in range(len(shapes))]
+    if tp_rank == owner:
+        recs = _get_store(tp_size).put_batch(packed, shapes, _keys=keys, **tags)
+        return recs if tp_rank == 0 else [None] * len(shapes)
+    if tp_rank != 0:
+        return [None] * len(shapes)
+    directory = os.environ[EXPORT_DIR]
+    dtype = str(packed.dtype)
+    return [
+        {"key": key, "dir": directory, "shape": list(shape), "dtype": dtype, **tags}
+        for key, shape in zip(keys, shapes)
+    ]
 
 
 class Exports:
@@ -467,11 +573,11 @@ def read(where: dict, directory: Optional[str] = None) -> Any:
     tensor, or the list of tensors when the exported value was a sequence.
     """
     if "file" not in where:
-        found = find(where["key"], directory)
+        found = find(where["key"], directory or where.get("dir"))
         if "rows" in where:  # one request's rows of a batched edit's write (`BatchContext.export`)
             start, length = where["rows"]
             return read(found[0])[start : start + length]
-        return [read(record) for record in found] if "leaf" in found[0] else read(found[0])
+        return [read(record) for record in found] if ("leaf" not in where and "leaf" in found[0]) else read(found[0])
     dtype = getattr(torch, where["dtype"].removeprefix("torch."))
     size = torch.empty(0, dtype=dtype).element_size()
     for extent in where["shape"]:

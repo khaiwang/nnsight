@@ -99,6 +99,74 @@ def test_sharded_store_wraps_and_reads_back_across_all_shards(tmp_path):
     assert len(find([0, "r0", 0, 0], directory=str(tmp_path))) == 1
 
 
+def test_parse_cpulist():
+    from nnsight.modeling.vllm.store import _parse_cpulist
+
+    assert _parse_cpulist("0-3,8,10-12\n") == {0, 1, 2, 3, 8, 10, 11, 12}
+    assert _parse_cpulist("") == set()
+
+
+def test_tp_round_robin_striping_reads_back_across_ranks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    pytest.importorskip("vllm")
+    import vllm.distributed.parallel_state as parallel_state
+    from nnsight.modeling.vllm import store
+
+    monkeypatch.setenv(store.EXPORT_DIR, str(tmp_path))
+    monkeypatch.setenv(store.EXPORT_SHARDS, "1")
+    monkeypatch.setenv(store.EXPORT_BUFFER, str(4 * 4096))
+
+    # Simulate 4 TP ranks in lockstep, each with its own Store (distinct pid) and _put_seq.
+    tp_size = 4
+    rank_stores = [None] * tp_size
+    rank_seqs = [0] * tp_size
+    tensors = [torch.randn(5, 16, dtype=torch.bfloat16) for _ in range(8)]
+
+    # 1) PP=1, TP=4 (no explicit key): rank 0 returns handles readable without directory arg.
+    rank0_handles = []
+    for t in tensors:
+        for r in range(tp_size):
+            monkeypatch.setattr(parallel_state, "get_tp_group", lambda r=r: SimpleNamespace(rank_in_group=r, world_size=tp_size))
+            monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+            monkeypatch.setattr(os, "getpid", lambda r=r: 10000 + r)
+            monkeypatch.setattr(store, "_store", rank_stores[r])
+            monkeypatch.setattr(store, "_put_seq", rank_seqs[r])
+            out = store.put(t, [list(t.shape)])
+            rank_stores[r] = store._store
+            rank_seqs[r] = store._put_seq
+            if r == 0:
+                rank0_handles.append(out[0])
+            else:
+                assert out == [None]
+
+    # 2) PP>1, TP=4 (explicit key): all ranks stripe writes into their own files.
+    pp_tensors = [torch.randn(3, 16, dtype=torch.float32) for _ in range(8)]
+    for i, t in enumerate(pp_tensors):
+        key = [1, "req0", 0, i]
+        for r in range(tp_size):
+            monkeypatch.setattr(parallel_state, "get_tp_group", lambda r=r: SimpleNamespace(rank_in_group=r, world_size=tp_size))
+            monkeypatch.setattr(os, "getpid", lambda r=r: 10000 + r)
+            monkeypatch.setattr(store, "_store", rank_stores[r])
+            monkeypatch.setattr(store, "_put_seq", rank_seqs[r])
+            store.put(t, [list(t.shape)], key=key)
+            rank_stores[r] = store._store
+            rank_seqs[r] = store._put_seq
+
+    assert all(s is not None for s in rank_stores)
+    for s in rank_stores:
+        s.flush()
+    assert len({s.path for s in rank_stores}) == tp_size
+
+    # Verify all PP=1 TP-striped handles read back bitwise-identical (with shape preserved).
+    for h, t in zip(rank0_handles, tensors):
+        assert h["shape"] == list(t.shape)
+        assert torch.equal(read(h), t)
+    # Verify all PP>1 TP-striped keys read back bitwise-identical.
+    for i, t in enumerate(pp_tensors):
+        assert torch.equal(read({"key": [1, "req0", 0, i]}, directory=str(tmp_path)), t)
+
+
 @pytest.fixture
 def one_rank(tmp_path, monkeypatch):
     """This process as a worker's first rank, with a store of its own."""
