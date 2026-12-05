@@ -1105,7 +1105,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
             return
         live = set(self.nnsight_requests.requests) | {g.name for g in self.nnsight_requests.groups}
         while pending and not (pending[0] & live):
-            entries = self._pipeline_bwd.try_recv(self.device)
+            # Decode on CPU so discarded trailing payloads skip unneeded H2D copies.
+            entries = self._pipeline_bwd.try_recv(torch.device("cpu"))
             if entries is None:
                 break
             pending.popleft()
@@ -1181,8 +1182,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
                         ]
                         step_reqs = list(self._pipeline_scheduled)
                         self._close_step()
-                        pooling = bool(getattr(self, "is_pooling_model", False))
-                        need = (not pooling) and self._stage_needs_backward(scheduled)
+                        need = (not self.is_pooling_model) and self._stage_needs_backward(scheduled)
                         waiters = incoming_waiters | ({interleaver.local_rank} if need else set())
                         # vLLM sends the dictionary without waiting, and waits for
                         # the send at the top of this stage's next step: the
@@ -1203,8 +1203,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
                     # On the last stage, only queue waiters/scheduled state if a
                     # real generative forward ran and expects sample_tokens() to
                     # follow (pooling models call pool() rather than sample_tokens).
-                    pooling = bool(getattr(self, "is_pooling_model", False))
-                    has_sample = bool(scheduled) and (not pooling) and self.execute_model_state is not None
+                    has_sample = bool(scheduled) and (not self.is_pooling_model) and self.execute_model_state is not None
                     if has_sample:
                         self._pipeline_scheduled = list(scheduled) + [
                             group.name for group in self.nnsight_requests.groups

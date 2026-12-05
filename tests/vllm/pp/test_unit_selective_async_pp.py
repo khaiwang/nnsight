@@ -402,14 +402,17 @@ with model.iter[2]:
 
 
 def _gloo_bwd_worker(rank: int, port: int, result_q: mp.Queue):
+    from datetime import timedelta
     import time
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group(backend="gloo", rank=rank, world_size=2)
     try:
-        pair_group = dist.new_group(ranks=[0, 1], backend="gloo")
-        ch = BackwardChannel({0: pair_group}, [0, 1], local_rank=rank, device=torch.device("cpu"))
+        # Use a short 2s Gloo group timeout with 0.5s keepalive and a 3.5s idle
+        # gap (longer than the Gloo timeout) to prove the channel survives idle.
+        pair_group = dist.new_group(ranks=[0, 1], backend="gloo", timeout=timedelta(seconds=2.0))
+        ch = BackwardChannel({0: pair_group}, [0, 1], local_rank=rank, device=torch.device("cpu"), keepalive_s=0.5)
         if rank == 1:
             # Message 0: includes an entry from stage 0 (must be filtered out) and stage 1.
             t = torch.arange(6, dtype=torch.float32).reshape(2, 3)
@@ -420,11 +423,12 @@ def _gloo_bwd_worker(rank: int, port: int, result_q: mp.Queue):
                     (VALUE, 1, "req0", 0, "l1.output", t),
                 ],
             )
-            # Message 1: trailing payload sent before idle sleep; receiver thread must
-            # absorb it immediately so sender never blocks or times out during idle.
+            # Message 1: trailing payload sent before an idle gap exceeding the 2s Gloo timeout.
             ch.send_many([0], [(VALUE, 1, "req_idle", 0, "l1.output", torch.ones(4))])
-            time.sleep(0.5)
-            # Message 2: unpicklable object triggers sender error sentinel so receiver wakes instead of hanging.
+            time.sleep(3.5)
+            # Message 2: normal post-idle payload must succeed cleanly.
+            ch.send_many([0], [(VALUE, 1, "req_after_idle", 0, "l1.output", torch.full((4,), 7.0))])
+            # Message 3: unpicklable object triggers sender error sentinel so receiver wakes instead of hanging.
             ch.send_many([0], [(VALUE, 1, "req0", 0, "l1.output", lambda x: x)])
             dist.barrier()
             # Error must remain latched permanently across subsequent checks.
@@ -444,11 +448,15 @@ def _gloo_bwd_worker(rank: int, port: int, result_q: mp.Queue):
             got0 = ch.recv(1, torch.device("cpu"), timeout=5.0)
             assert len(got0) == 1 and got0[0][1] == 1 and got0[0][4] == "l1.output"
             assert torch.equal(got0[0][5], torch.arange(6, dtype=torch.float32).reshape(2, 3))
-            # Sleep past idle interval; background receiver thread already absorbed Message 1.
-            time.sleep(0.5)
+            # Sleep longer than the 2s Gloo group timeout; keepalive keeps the pair alive
+            # and background receiver thread already absorbed Message 1.
+            time.sleep(3.5)
             got1 = ch.try_recv(torch.device("cpu"))
             assert got1 is not None and len(got1) == 1 and torch.equal(got1[0][5], torch.ones(4))
-            # Message 2: error sentinel wakes recv promptly.
+            # Message 2: post-idle payload arrives cleanly.
+            got2 = ch.recv(1, torch.device("cpu"), timeout=5.0)
+            assert len(got2) == 1 and torch.equal(got2[0][5], torch.full((4,), 7.0))
+            # Message 3: error sentinel wakes recv promptly.
             err_msg = None
             try:
                 ch.recv(1, torch.device("cpu"), timeout=5.0)
