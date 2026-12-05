@@ -504,3 +504,61 @@ def test_backward_channel_detects_seq_mismatch():
     ch._inbox.put(("DATA", int(hdr[0].item()), blob))
     with pytest.raises(RuntimeError, match="stream desync"):
         ch.recv(1, torch.device("cpu"), timeout=1.0)
+
+
+def test_execute_model_does_not_mutate_cached_intermediate_tensors(monkeypatch):
+    """Under piecewise CUDA graphs, vLLM returns the same cached IntermediateTensors
+    object across replays of a batch size. execute_model must never mutate
+    output.tensors in place (which would leak WAITERS or nnsight.t* keys into
+    later steps)."""
+    from vllm.sequence import IntermediateTensors
+
+    cached_out = IntermediateTensors({"hidden_states": torch.zeros(1, 2)})
+    need_flag = [True]
+
+    monkeypatch.setattr(runner_module.GPUModelRunner, "execute_model", lambda self, *a, **kw: cached_out)
+    monkeypatch.setattr(
+        runner_module,
+        "get_pp_group",
+        lambda: SimpleNamespace(world_size=2, rank_in_group=0, is_last_rank=False),
+    )
+
+    module_map = PPModuleMap(2)
+    module_map.set_derived_owners({"l0": 0, "l1": 1})
+    bwd = _InMemoryBwd(2)
+    proxy = _StageProxy(0, 2, module_map, bwd)
+
+    runner = object.__new__(NNsightGPUModelRunner)
+    runner.nnsight_pp = True
+    runner.is_pooling_model = False
+    runner.device = torch.device("cpu")
+    runner.nnsight_model = proxy.nnsight_model
+    runner.nnsight_requests = proxy.nnsight_requests
+    runner._pipeline_bwd = proxy._pipeline_bwd
+    runner._pipeline_scheduled = []
+    runner._pipeline_sent = {}
+    runner._pipeline_waiters_queue = deque()
+    runner._pipeline_pending_bwd = deque()
+    runner._pipeline_has_step = False
+    runner._stage_needs_backward = lambda scheduled: need_flag[0]
+
+    sched = SimpleNamespace(num_scheduled_tokens={"req0": 1}, finished_req_ids=set())
+
+    # Step 0: stage needs backward + has an outbox tensor -> must return a fresh
+    # IntermediateTensors with WAITERS and nnsight.t0, without mutating cached_out.
+    proxy.interleaver.outbox.append((VALUE, 0, "req0", 0, "model.l0.output", torch.ones(1, 2)))
+    out0 = runner.execute_model(sched)
+    assert out0 is not cached_out
+    assert list(cached_out.tensors.keys()) == ["hidden_states"]
+    assert WAITERS in out0.tensors and out0.tensors[WAITERS] == [0]
+    assert "nnsight.meta" in out0.tensors
+
+    # Step 1: stage does NOT need backward and outbox is empty -> must NOT inherit
+    # WAITERS or stale nnsight.* keys from step 0's replay of cached_out.
+    runner._pipeline_pending_bwd.clear()
+    need_flag[0] = False
+    out1 = runner.execute_model(sched)
+    assert list(cached_out.tensors.keys()) == ["hidden_states"]
+    assert WAITERS not in out1.tensors
+    assert "nnsight.meta" not in out1.tensors
+    assert list(out1.tensors.keys()) == ["hidden_states"]
