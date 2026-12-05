@@ -113,8 +113,11 @@ def test_vectorized_known_not_set_on_step0_error():
     err_group.members = []
     err_group.looped = False
     err_group.exception = RuntimeError("data-dependent failure")
-    err_group.alive = False
+    err_group.worker = None
     err_group.pending = None
+    err_group.saves = {}
+    err_group.lcls = {}
+    err_group.presaved = set()
     reqs.groups.append(err_group)
 
     reqs.close([err_group], serve=False)
@@ -126,8 +129,11 @@ def test_vectorized_known_not_set_on_step0_error():
     ok_group.members = []
     ok_group.looped = True
     ok_group.exception = None
-    ok_group.alive = False
+    ok_group.worker = None
     ok_group.pending = None
+    ok_group.saves = {}
+    ok_group.lcls = {}
+    ok_group.presaved = set()
     reqs.groups.append(ok_group)
 
     reqs.close([ok_group], serve=False)
