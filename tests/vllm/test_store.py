@@ -33,7 +33,7 @@ def test_the_bytes_between_tensors_are_zero(tmp_path):
 
 
 def test_a_full_ring_holds_the_caller_until_the_writer_drains(tmp_path, monkeypatch):
-    store = Store(str(tmp_path), capacity=4096)
+    store = Store(str(tmp_path), capacity=4096, standalone=False)
     gate = threading.Event()
     monkeypatch.setattr(os, "pwrite", lambda *args, pwrite=os.pwrite: (gate.wait(), pwrite(*args))[1])
     first, second = torch.ones(100, dtype=torch.float64), torch.zeros(100, dtype=torch.float64)
@@ -46,6 +46,34 @@ def test_a_full_ring_holds_the_caller_until_the_writer_drains(tmp_path, monkeypa
     blocked.join(5)
     store.flush()
     assert torch.equal(read(records[0]), first) and torch.equal(read(records[1]), second)
+    store.close()
+
+
+def test_standalone_full_ring_holds_the_caller_until_the_writer_drains(tmp_path):
+    import signal
+
+    store = Store(str(tmp_path), capacity=4096, standalone=True)
+    try:
+        assert store._proc is not None
+        os.kill(store._proc.pid, signal.SIGSTOP)
+        first, second = torch.ones(100, dtype=torch.float64), torch.zeros(100, dtype=torch.float64)
+        written = [store.put(first)]
+        blocked = threading.Thread(target=lambda: written.append(store.put(second)))
+        blocked.start()
+        blocked.join(0.3)
+        assert blocked.is_alive()
+        os.kill(store._proc.pid, signal.SIGCONT)
+        blocked.join(5)
+        assert not blocked.is_alive()
+        store.flush()
+        assert torch.equal(read(written[0]), first) and torch.equal(read(written[1]), second)
+    finally:
+        if store._proc is not None and store._proc.poll() is None:
+            try:
+                os.kill(store._proc.pid, signal.SIGCONT)
+            except OSError:
+                pass
+        store.close()
 
 
 def test_a_tensor_larger_than_the_ring_is_refused(tmp_path):
@@ -104,6 +132,116 @@ def test_parse_cpulist():
 
     assert _parse_cpulist("0-3,8,10-12\n") == {0, 1, 2, 3, 8, 10, 11, 12}
     assert _parse_cpulist("") == set()
+
+
+def test_standalone_writer_wraps_shards_zero_worker_threads(tmp_path):
+    from nnsight.modeling.vllm.store import find
+
+    before_threads = threading.active_count()
+    store = Store(str(tmp_path), capacity=3 * 4096, shards=4, standalone=True)
+    try:
+        # Standalone OS writer must spawn zero background Python threads in the worker process.
+        assert threading.active_count() == before_threads
+        tensors = [
+            torch.randn(rows, 37, dtype=dtype)
+            for rows, dtype in [(3, torch.float32), (7, torch.bfloat16), (1, torch.float16)] * 16
+        ]
+        tensors.append(torch.empty(0, 37))
+        # Also include a strided slice to verify row-major packing.
+        strided = torch.randn(6, 8)[:, ::2]
+        where = [store.put(t, key=[0, f"s{i}", 0, 0]) for i, t in enumerate(tensors)]
+        w_strided = store.put_batch(strided, [[2, 4], [4, 4]])
+        store.flush()
+        assert len({r["file"] for r in where}) == 4
+        for i, (t, rec) in enumerate(zip(tensors, where)):
+            assert torch.equal(read(rec), t)
+            assert torch.equal(read({"key": [0, f"s{i}", 0, 0]}, directory=str(tmp_path)), t)
+        assert torch.equal(read(w_strided[0]), strided[:2])
+        assert torch.equal(read(w_strided[1]), strided[2:])
+        assert len(find([0, "s0", 0, 0], directory=str(tmp_path))) == 1
+    finally:
+        store.close()
+
+
+def test_standalone_writer_zeroes_padding_bytes(tmp_path):
+    store = Store(str(tmp_path), capacity=4096, standalone=True)
+    try:
+        store.put(torch.full((1000,), 7, dtype=torch.uint8))
+        second = store.put(torch.full((10,), 9, dtype=torch.uint8))
+        store.flush()
+        with open(store.path, "rb") as file:
+            data = file.read()
+        assert second["offset"] == 4096 and data[4096:4106] == bytes([9]) * 10
+        assert not any(data[4106:])
+    finally:
+        store.close()
+
+
+def test_standalone_writer_propagates_errors_without_hanging(tmp_path):
+    store = Store(str(tmp_path), capacity=4096, standalone=True)
+    try:
+        # Force the writer subprocess to exit abruptly; next op must raise cleanly.
+        assert store._proc is not None
+        store._proc.kill()
+        store._proc.wait()
+        with pytest.raises(RuntimeError, match="exited unexpectedly|failed"):
+            store.put(torch.ones(16))
+    finally:
+        store.close()
+
+
+def test_failed_copy_does_not_wedge_ring(tmp_path, monkeypatch):
+    store = Store(str(tmp_path), capacity=2 * 4096, standalone=True)
+    try:
+        real_region = store._region
+        boom = {"raised": False}
+
+        def flaky_region(start, tensor):
+            if not boom["raised"]:
+                boom["raised"] = True
+                raise MemoryError("simulated copy failure")
+            return real_region(start, tensor)
+
+        monkeypatch.setattr(store, "_region", flaky_region)
+        with pytest.raises(MemoryError, match="simulated copy failure"):
+            store.put(torch.ones(16))
+        # Ring must remain un-wedged across multiple subsequent wraps.
+        a = torch.full((100,), 1.0)
+        b = torch.full((100,), 2.0)
+        c = torch.full((100,), 3.0)
+        ra, rb, rc = store.put(a), store.put(b), store.put(c)
+        store.flush()
+        assert torch.equal(read(ra), a)
+        assert torch.equal(read(rb), b)
+        assert torch.equal(read(rc), c)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_direct_cuda_tensors_empty_strided_and_unflushed_close(tmp_path, standalone):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    store = Store(str(tmp_path), capacity=4 * 4096, shards=2, standalone=standalone)
+    try:
+        items = [
+            torch.randn(11, 37, dtype=torch.bfloat16, device="cuda"),
+            torch.empty(0, 37, dtype=torch.bfloat16, device="cuda"),
+            torch.randn(8, 16, dtype=torch.float16, device="cuda")[:, ::2],
+            torch.randn(5, 37, dtype=torch.float32, device="cuda"),
+        ] * 4
+        written = [store.put(t) for t in items]
+        store.flush()
+        for t, rec in zip(items, written):
+            assert torch.equal(read(rec), t.cpu())
+        # Verify strict per-shard .idx ordering (empty tensors never jump ahead of in-flight CUDA writes).
+        for shard_idx, path in enumerate(store.paths):
+            expected = [rec for i, rec in enumerate(written) if i % 2 == shard_idx]
+            assert records(path) == expected
+        # Queue an unflushed CUDA write and close immediately without flush: must not crash or leak.
+        store.put(torch.randn(16, 32, dtype=torch.bfloat16, device="cuda"))
+    finally:
+        store.close()
 
 
 def test_tp_round_robin_striping_reads_back_across_ranks(tmp_path, monkeypatch):

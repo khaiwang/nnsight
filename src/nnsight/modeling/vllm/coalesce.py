@@ -57,7 +57,7 @@ def tokenwise() -> Callable[[Call], bool]:
     Built on demand so the module stays importable without vLLM.
     """
     from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
-    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm, RMSNorm
     from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -67,6 +67,7 @@ def tokenwise() -> Callable[[Call], bool]:
         torch.nn.LayerNorm,
         torch.nn.RMSNorm,
         torch.nn.Embedding,
+        VLLMLayerNorm,
         ColumnParallelLinear,
         RowParallelLinear,
         VocabParallelEmbedding,
@@ -82,7 +83,7 @@ def tokenwise() -> Callable[[Call], bool]:
             # A module another pipeline stage holds runs here as its meta copy
             # on the owner's state, so it is judged by that copy's class.
             module = module._pp_meta
-        if isinstance(module, RMSNorm):
+        if isinstance(module, (RMSNorm, GemmaRMSNorm)):
             return len(call.args) + len(call.kwargs) == 1
         return isinstance(module, always)
 
