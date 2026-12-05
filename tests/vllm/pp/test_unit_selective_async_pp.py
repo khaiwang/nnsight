@@ -402,6 +402,8 @@ with model.iter[2]:
 
 
 def _gloo_bwd_worker(rank: int, port: int, result_q: mp.Queue):
+    import time
+
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group(backend="gloo", rank=rank, world_size=2)
@@ -418,40 +420,55 @@ def _gloo_bwd_worker(rank: int, port: int, result_q: mp.Queue):
                     (VALUE, 1, "req0", 0, "l1.output", t),
                 ],
             )
-            # Message 1: unpicklable object triggers sender error sentinel so receiver wakes instead of hanging.
+            # Message 1: trailing payload sent before idle sleep; receiver thread must
+            # absorb it immediately so sender never blocks or times out during idle.
+            ch.send_many([0], [(VALUE, 1, "req_idle", 0, "l1.output", torch.ones(4))])
+            time.sleep(0.5)
+            # Message 2: unpicklable object triggers sender error sentinel so receiver wakes instead of hanging.
             ch.send_many([0], [(VALUE, 1, "req0", 0, "l1.output", lambda x: x)])
             dist.barrier()
             # Error must remain latched permanently across subsequent checks.
+            latched = False
             try:
                 ch._check_error()
-                latched = False
             except RuntimeError:
                 latched = True
+            latched_twice = False
             try:
                 ch._check_error()
-                latched_twice = True
             except RuntimeError:
                 latched_twice = True
             ch.close()
             result_q.put((rank, latched and latched_twice))
         else:
-            got = ch.recv(1, torch.device("cpu"))
-            assert len(got) == 1 and got[0][1] == 1 and got[0][4] == "l1.output"
-            assert torch.equal(got[0][5], torch.arange(6, dtype=torch.float32).reshape(2, 3))
+            got0 = ch.recv(1, torch.device("cpu"), timeout=5.0)
+            assert len(got0) == 1 and got0[0][1] == 1 and got0[0][4] == "l1.output"
+            assert torch.equal(got0[0][5], torch.arange(6, dtype=torch.float32).reshape(2, 3))
+            # Sleep past idle interval; background receiver thread already absorbed Message 1.
+            time.sleep(0.5)
+            got1 = ch.try_recv(torch.device("cpu"))
+            assert got1 is not None and len(got1) == 1 and torch.equal(got1[0][5], torch.ones(4))
+            # Message 2: error sentinel wakes recv promptly.
             err_msg = None
             try:
-                ch.recv(1, torch.device("cpu"))
+                ch.recv(1, torch.device("cpu"), timeout=5.0)
             except RuntimeError as exc:
                 err_msg = str(exc)
+            # Bounded timeout when no further message is sent.
+            timed_out = False
+            try:
+                ch.recv(1, torch.device("cpu"), timeout=0.15)
+            except TimeoutError:
+                timed_out = True
             dist.barrier()
             ch.close()
-            result_q.put((rank, err_msg))
+            result_q.put((rank, (err_msg, timed_out)))
     finally:
         dist.destroy_process_group()
 
 
 def test_backward_channel_real_gloo_transfer_and_error_sentinel():
-    """Real 2-process Gloo BackwardChannel filters per-stage entries, verifies seq, and propagates sender errors."""
+    """Real 2-process Gloo BackwardChannel filters per-stage entries, absorbs idle sends, enforces timeout, and propagates errors."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -465,4 +482,17 @@ def test_backward_channel_real_gloo_transfer_and_error_sentinel():
         assert p.exitcode == 0, f"worker exited with {p.exitcode}"
     results = dict([q.get(timeout=5.0), q.get(timeout=5.0)])
     assert results[1] is True
-    assert results[0] is not None and "PP backward sender failed" in results[0]
+    err_msg, timed_out = results[0]
+    assert err_msg is not None and "PP backward sender failed" in err_msg
+    assert timed_out is True
+
+
+def test_backward_channel_detects_seq_mismatch():
+    """Out-of-order sequence number raises a clear stream desync error."""
+    from nnsight.modeling.vllm.pp_transport import encode
+
+    ch = BackwardChannel({}, [0, 1], local_rank=0, device=torch.device("cpu"))
+    hdr, blob = encode({"seq": 7, "entries": [], "cuda": []})
+    ch._inbox.put(("DATA", int(hdr[0].item()), blob))
+    with pytest.raises(RuntimeError, match="stream desync"):
+        ch.recv(1, torch.device("cpu"), timeout=1.0)

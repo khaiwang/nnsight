@@ -837,13 +837,12 @@ class NNsightGPUModelRunner(GPUModelRunner):
         tensor-parallel column (``new_group`` is collective, so every rank
         creates every column's group and keeps its own).
         """
-        from datetime import timedelta
         import torch.distributed as dist
 
         from ..pp import PPModuleMap, build_meta_tree, derive_owners, is_pp_missing, pipeline_columns, shared_modules, stub_rank_gated_modules
         from ..pp_envoys import install_shells
         from ..pp_interleaver import PPInterleaver
-        from ..pp_transport import TIMEOUT_S, BackwardChannel, Link
+        from ..pp_transport import BackwardChannel, Link
 
         pp_group = get_pp_group()
         world, local = pp_group.world_size, pp_group.rank_in_group
@@ -886,7 +885,11 @@ class NNsightGPUModelRunner(GPUModelRunner):
                 my_column = col
             for dst_idx in range(len(col) - 1):
                 pair = [col[dst_idx], col[-1]]
-                pair_group = dist.new_group(ranks=pair, backend="gloo", timeout=timedelta(seconds=TIMEOUT_S))
+                # Do NOT bind a short Gloo timeout to the long-lived receiver
+                # thread (which sits in dist.recv while the engine is idle);
+                # BackwardChannel.recv() enforces TIMEOUT_S on the inbox queue
+                # only while the main thread is actively awaiting a payload.
+                pair_group = dist.new_group(ranks=pair, backend="gloo")
                 if my_rank in pair:
                     bwd_groups[dst_idx] = pair_group
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -1094,6 +1097,19 @@ class NNsightGPUModelRunner(GPUModelRunner):
             entries = self._pipeline_bwd.recv(last, self.device)
             interleaver.receive([e for e in entries if e[2] in live], forward=False)
 
+    def _reap_retired_pending_backward(self) -> None:
+        """Non-blockingly discard already-arrived backward payloads at the head
+        of the FIFO whose requests have all been retired."""
+        pending = self._pipeline_pending_bwd
+        if not pending:
+            return
+        live = set(self.nnsight_requests.requests) | {g.name for g in self.nnsight_requests.groups}
+        while pending and not (pending[0] & live):
+            entries = self._pipeline_bwd.try_recv(self.device)
+            if entries is None:
+                break
+            pending.popleft()
+
     def execute_model(self, scheduler_output: "SchedulerOutput", *args: Any, **kwargs: Any) -> Any:
         interleaver = self.nnsight_model.interleaver
         # A dummy run schedules made-up requests, and exchanges nothing.
@@ -1165,7 +1181,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
                         ]
                         step_reqs = list(self._pipeline_scheduled)
                         self._close_step()
-                        need = self._stage_needs_backward(scheduled)
+                        pooling = bool(getattr(self, "is_pooling_model", False))
+                        need = (not pooling) and self._stage_needs_backward(scheduled)
                         waiters = incoming_waiters | ({interleaver.local_rank} if need else set())
                         # vLLM sends the dictionary without waiting, and waits for
                         # the send at the top of this stage's next step: the
@@ -1184,9 +1201,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
                                 interleaver.arrived[req_id] = interleaver.rounds.get(req_id, 0)
                 else:
                     # On the last stage, only queue waiters/scheduled state if a
-                    # real forward ran and expects sample_tokens() to follow
-                    # (execute_model_state is set by vLLM iff sample_tokens runs).
-                    has_sample = bool(scheduled) and getattr(self, "execute_model_state", None) is not None
+                    # real generative forward ran and expects sample_tokens() to
+                    # follow (pooling models call pool() rather than sample_tokens).
+                    pooling = bool(getattr(self, "is_pooling_model", False))
+                    has_sample = bool(scheduled) and (not pooling) and self.execute_model_state is not None
                     if has_sample:
                         self._pipeline_scheduled = list(scheduled) + [
                             group.name for group in self.nnsight_requests.groups
@@ -1422,6 +1440,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
         # A worker that sat out the step before its request ended is still in `out`,
         # holding its scope, until a next step that an idle engine never takes.
         requests.out = {mediator for mediator in requests.out if mediator.alive}
+        # Non-blockingly discard already-arrived trailing backward payloads for
+        # retired requests so an idle engine retains no stale buffers.
+        if getattr(self, "nnsight_pp", False) and not get_pp_group().is_last_rank:
+            self._reap_retired_pending_backward()
 
         if not get_tp_group().is_first_rank:
             return None
