@@ -42,7 +42,7 @@ from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unw
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batched import BatchContext, GroupMediator, span_of
-from ..vectorized import VectorMediator, split
+from ..vectorized import VectorMediator, joined, plain, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -226,6 +226,11 @@ class Requests:
         # from its first run. Their `state` counts each request's steps.
         self.vectorized: dict[str, bool] = {}
         self.vectorized_known: set[str] = set()
+        # Whether the engine may run a prompt in pieces (chunked prefill, or a
+        # prefix served from the cache), and, for the step being scoped, which
+        # requests' pieces do not reach the end of their prompt (`note_pieces`).
+        self.pieces = False
+        self.partial: set[str] = set()
         self.groups: list = []
         self.serial = 0
         self.device = device
@@ -330,7 +335,8 @@ class Requests:
                 if registration_id in self.state:
                     # Batched: run by each step's group worker (see `scope`).
                     request.groups.append(registration_id)
-                    request.shelf[registration_id] = {"saves": {}, "error": None}
+                    # "partial": what a vectorized edit saved on the pieces of a split prompt so far.
+                    request.shelf[registration_id] = {"saves": {}, "error": None, "partial": {}}
                     continue
                 # A scope of its own, down to the containers bound outside the
                 # block: otherwise every request appends to one list, and each
@@ -384,6 +390,20 @@ class Requests:
             request.mediator = None
             request.copies = {}
             request.groups = []
+
+    def note_pieces(self, batch: "InputBatch") -> None:
+        """Note the requests whose tokens this step stop short of the end of their prompt.
+
+        A vectorized edit runs on such a piece as on any tokens; it is not a
+        step of the request's generation, and the last prompt token is not in
+        it (see ``..vectorized``). ``batch`` knows, per row, the prompt's
+        length and how much of it is computed before this step.
+        """
+        self.partial = {
+            request_id
+            for row, request_id in enumerate(batch.req_ids)
+            if batch.num_computed_prefill_tokens_np[row] + int(batch.num_scheduled_tokens[row]) < int(batch.prefill_len_np[row])
+        }
 
     def workers(self) -> list:
         """Every worker this engine is carrying, traced and registered alike."""
@@ -452,6 +472,8 @@ class Requests:
                 offset += tokens
             requests = [request for request, _, _, _ in members]
             batch = BatchContext(requests, spans, self.state[registration_id], self.device)
+            batch.pieces = self.pieces
+            batch.final = [request.id not in self.partial for request in requests]
             kind = GroupMediator if steps is None else functools.partial(VectorMediator, steps=steps)
             mediator = kind(
                 self.templates[registration_id], registration_id, requests, batch,
@@ -482,9 +504,13 @@ class Requests:
                     if registration_id in self.vectorized:
                         # A block that does not loop over the steps runs a
                         # request's first step only, as it does on one request.
+                        # A piece of a prompt that stops short of its end is
+                        # not a step: the request stays at step 0 until the
+                        # piece that holds its last prompt token.
                         steps = self.state[registration_id]
                         step = steps.get(request.id, 0)
-                        steps[request.id] = step + 1
+                        if request.id not in self.partial:
+                            steps[request.id] = step + 1
                         if step > 0 and not self.vectorized[registration_id]:
                             continue
                     key = registration_id if alone or step is not None else (registration_id, request.id)
@@ -630,12 +656,23 @@ class Requests:
 
         A saved list grows by the step's items; any other saved value replaces
         the one the step before left, as a variable bound in a loop does.
+
+        A request whose prompt runs in pieces gets one step's values for them
+        all: its rows of a per-token value from every piece, joined, and
+        anything else from the piece that holds its last prompt token
+        (``joined``). Until that piece its values wait on its shelf.
         """
         for name, value in _saved(group).items():
-            for request, part in zip(group.members, split(value, group.batch)):
+            for request, part, final in zip(group.members, split(value, group.batch, mark=True), group.batch.final):
                 shelf = request.shelf.get(group.registration)
                 if shelf is None:
                     continue
+                if name in shelf["partial"]:
+                    part = joined(shelf["partial"].pop(name), part)
+                if not final:
+                    shelf["partial"][name] = part
+                    continue
+                part = plain(part)
                 if isinstance(value, list):
                     shelf["saves"].setdefault(name, []).extend(part)
                 else:
@@ -810,6 +847,9 @@ class NNsightGPUModelRunner(GPUModelRunner):
             serve=interleaver.serve if self.nnsight_pp else None,
             reports=self._reports_saves if self.nnsight_pp else None,
             serve_group=self._group_needs_backward if self.nnsight_pp else None,
+        )
+        self.nnsight_requests.pieces = (
+            self.vllm_config.scheduler_config.enable_chunked_prefill or self.vllm_config.cache_config.enable_prefix_caching
         )
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
@@ -1045,6 +1085,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             scheduler_output.scheduled_new_reqs, self.nnsight_persistent_objects
         )
         requests.refuse_chunked(batch)
+        requests.note_pieces(batch)
         # The batch's order, not the scheduler's: the forward's tensors follow the batch.
         spans = list(zip(batch.req_ids, batch.num_scheduled_tokens.tolist()))
         requests.scope(self.nnsight_model, spans)
