@@ -1186,11 +1186,18 @@ class NNsightGPUModelRunner(GPUModelRunner):
                         waiters = incoming_waiters | ({interleaver.local_rank} if need else set())
                         # vLLM sends the dictionary without waiting, and waits for
                         # the send at the top of this stage's next step: the
-                        # tensors added here are kept until then.
-                        self._pipeline_sent = pack(interleaver.flush_forward())
+                        # tensors added here are kept until then. Never mutate
+                        # ``output.tensors`` in place: under piecewise CUDA graphs
+                        # vLLM returns a cached ``IntermediateTensors`` across
+                        # replays of the same batch size, so in-place updates
+                        # would leak stale ``WAITERS`` or ``nnsight.t*`` keys into
+                        # subsequent steps.
+                        fwd_entries = interleaver.flush_forward()
+                        self._pipeline_sent = pack(fwd_entries) if fwd_entries else {}
                         if waiters:
                             self._pipeline_sent[WAITERS] = sorted(waiters)
-                        output.tensors.update(self._pipeline_sent)
+                        if self._pipeline_sent:
+                            output = IntermediateTensors({**output.tensors, **self._pipeline_sent})
                         if need:
                             self._pipeline_pending_bwd.append(set(step_reqs))
                         else:
