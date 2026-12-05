@@ -54,7 +54,7 @@ def test_sharded_requests_of_one_trace_match_each_traced_alone(vllm_qwen_tp, bod
 def test_the_predicate_decides_by_class_and_call_form():
     from types import SimpleNamespace
 
-    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm, RMSNorm
 
     from nnsight.intervention.interleaver import Call
     from nnsight.modeling.vllm.coalesce import tokenwise
@@ -75,11 +75,13 @@ def test_the_predicate_decides_by_class_and_call_form():
     for module in (torch.nn.Linear(8, 4), Projection(8, 4), torch.nn.LayerNorm(8), torch.nn.Embedding(5, 8)):
         assert eligible(call(module, rows))
     # Only its class is read; building one needs an engine's config.
-    norm = RMSNorm.__new__(RMSNorm)
-    assert eligible(call(norm, rows))
-    # With a residual it adds and normalizes in place.
-    assert not eligible(call(norm, rows, rows))
-    assert not eligible(call(norm, rows, residual=rows))
+    for norm_cls in (RMSNorm, GemmaRMSNorm):
+        norm = norm_cls.__new__(norm_cls)
+        assert eligible(call(norm, rows))
+        # With a residual it runs the fused 2-arg form (in-place on fused kernels).
+        assert not eligible(call(norm, rows, rows))
+        assert not eligible(call(norm, rows, residual=rows))
+    assert eligible(call(VLLMLayerNorm.__new__(VLLMLayerNorm), rows))
     # Modules that mix rows, and containers, whatever they hold.
     for module in (Pool(), torch.nn.MultiheadAttention(8, 2), torch.nn.Sequential(torch.nn.Linear(8, 8))):
         assert not eligible(call(module, rows))

@@ -50,11 +50,13 @@ def tokenwise() -> Callable[[Call], bool]:
 
     A call of a module of one of these classes is, matched against the module's
     MRO so their subclasses (``QKVParallelLinear``, ``ParallelLMHead``) are
-    covered. vLLM's ``RMSNorm`` is only when called with the hidden state alone:
-    given a residual as well it adds and normalizes in place, and the caller of
-    a shared call would not find the result in its own tensors. A module of any
-    other class (attention, a pooler, a whole decoder layer) is never shared.
-    Built on demand so the module stays importable without vLLM.
+    covered. vLLM's ``RMSNorm`` and ``GemmaRMSNorm`` are only when called with
+    the hidden state alone: given a residual as well they return a fused
+    ``(hidden, residual)`` pair (and mutate the residual in place on fused
+    kernels), so a shared call would not leave the result in each caller's own
+    tensors. A module of any other class (attention, a pooler, a whole decoder
+    layer) is never shared. Built on demand so the module stays importable
+    without vLLM.
     """
     from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm, LayerNorm as VLLMLayerNorm, RMSNorm
