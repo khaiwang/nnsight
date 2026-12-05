@@ -203,9 +203,11 @@ class Requests:
         enrol: Optional[Callable[[Any, str, int], None]] = None,
         device: Any = "cpu",
         serve: Optional[Callable[[list], None]] = None,
+        reports: Optional[Callable[[Any], bool]] = None,
     ) -> None:
         self.release = release
         self.serve = serve
+        self.reports = reports
         #: Told each worker of a new request, with its request id and its place among the request's workers.
         self.enrol = enrol
         self.requests: dict[str, Request] = {}
@@ -554,7 +556,7 @@ class Requests:
                 continue
             for registration_id, mediator in request.copies.items():
                 self.finish_dangling(mediator, quiet=True)
-                saved = _saved(mediator)
+                saved = _saved(mediator) if (self.reports is None or self.reports(mediator)) else {}
                 # A block that raised has to be reported: it saved nothing, and
                 # without this a broken registration would look like an idle one.
                 error = _error(mediator)
@@ -591,9 +593,10 @@ class Requests:
             self.groups.remove(group)
             self.finish_dangling(group, quiet=True)
             error = _error(group)
+            keep_saves = self.reports is None or self.reports(group)
             if isinstance(group, VectorMediator):
                 self.vectorized[group.registration] = self.vectorized.get(group.registration, False) or group.looped
-                if error is None:
+                if error is None and keep_saves:
                     self.deliver(group)
             elif error is None and _saved(group):
                 error = capture_exception(ValueError(
@@ -602,8 +605,11 @@ class Requests:
                 ))
             for request in group.members:
                 shelf = request.shelf.get(group.registration)
-                if shelf is not None and error is not None and shelf["error"] is None:
-                    shelf["error"] = error
+                if shelf is not None:
+                    if not keep_saves:
+                        shelf["saves"].clear()
+                    if error is not None and shelf["error"] is None:
+                        shelf["error"] = error
             if self.release is not None:
                 self.release(group.name)
 
@@ -790,6 +796,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
             enrol=interleaver.enrol if self.nnsight_pp else None,
             device=self.device,
             serve=interleaver.serve if self.nnsight_pp else None,
+            reports=self._reports_saves if self.nnsight_pp else None,
         )
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}

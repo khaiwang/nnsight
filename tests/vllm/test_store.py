@@ -85,6 +85,20 @@ def test_a_batch_whose_shapes_do_not_fill_the_tensor_is_refused(tmp_path):
         Store(str(tmp_path)).put_batch(torch.zeros(3, 4), [[2, 4]])
 
 
+def test_sharded_store_wraps_and_reads_back_across_all_shards(tmp_path):
+    from nnsight.modeling.vllm.store import find
+
+    store = Store(str(tmp_path), capacity=6 * 4096, shards=4)
+    tensors = [torch.randn(rows, 37, dtype=dtype) for rows, dtype in [(3, torch.float32), (7, torch.bfloat16), (5, torch.float16)] * 12]
+    where = [store.put(tensor, key=[0, f"r{i}", 0, 0]) for i, tensor in enumerate(tensors)]
+    store.flush()
+    assert len({record["file"] for record in where}) == 4
+    for i, (tensor, record) in enumerate(zip(tensors, where)):
+        assert torch.equal(read(record), tensor)
+        assert torch.equal(read({"key": [0, f"r{i}", 0, 0]}, directory=str(tmp_path)), tensor)
+    assert len(find([0, "r0", 0, 0], directory=str(tmp_path))) == 1
+
+
 @pytest.fixture
 def one_rank(tmp_path, monkeypatch):
     """This process as a worker's first rank, with a store of its own."""

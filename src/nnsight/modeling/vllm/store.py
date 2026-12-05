@@ -48,57 +48,100 @@ EXPORT_BUFFER = "NNSIGHT_VLLM_EXPORT_BUFFER"
 #: Bytes of device memory that may hold tensors waiting for their copy (default 2 GiB).
 EXPORT_STAGING = "NNSIGHT_VLLM_EXPORT_STAGING"
 
+#: Parallel shard files / writer threads per worker (default: 4-8 matched to RAID-0 NVMe).
+EXPORT_SHARDS = "NNSIGHT_VLLM_EXPORT_SHARDS"
+
 # Direct I/O needs the memory address, the length and the file offset of every
 # write to be multiples of the device's block size.
 _BLOCK = 4096
 
 
+def _open_export_file(path: str) -> int:
+    try:
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o644)
+    except OSError:
+        # A filesystem without direct I/O (tmpfs): through the page cache.
+        return os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+
+
 class Store:
-    """One process's append-only file of exported tensors.
+    """One process's append-only export store (1 or more parallel shard files).
 
     Three stages, each bounded, so a slow stage slows the one before it
     instead of growing memory:
 
     1. `put` copies the tensor on its own device (a kernel the forward does
-       not wait for), reserves a region of a pinned host ring and a file
-       offset, and returns.
+       not wait for), reserves a region of a pinned host ring and a shard
+       file offset, and returns.
     2. A drain thread copies each staged tensor to its region on a stream of
        its own, so the forward's stream never carries the transfer.
-    3. A writer thread writes the ring's regions to the file in the order
-       they were reserved, with direct I/O where the filesystem has it:
-       the bytes go from pinned memory to the device without a pass through
-       the page cache.
+    3. ``shards`` writer threads write the ring's regions to ``shards``
+       independent files in parallel with direct I/O where the filesystem
+       supports it, saturating multi-NVMe RAID arrays without per-inode
+       ``i_rwsem`` serialization.
     """
 
-    def __init__(self, directory: str, capacity: int = 4 << 30, staging: int = 2 << 30) -> None:
+    def __init__(
+        self,
+        directory: str,
+        capacity: int = 4 << 30,
+        staging: int = 2 << 30,
+        shards: int = 1,
+    ) -> None:
         os.makedirs(directory, exist_ok=True)
-        self.path = os.path.join(directory, f"{os.getpid()}.bin")
-        try:
-            self.file = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_DIRECT, 0o644)
-        except OSError:
-            # A filesystem without direct I/O (tmpfs): through the page cache.
-            self.file = os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o644)
-        self.offset = -(-os.fstat(self.file).st_size // _BLOCK) * _BLOCK
+        self.shards = max(1, int(shards))
+        pid = os.getpid()
+        if self.shards == 1:
+            self.paths = [os.path.join(directory, f"{pid}.bin")]
+        else:
+            self.paths = [os.path.join(directory, f"{pid}.{i}.bin") for i in range(self.shards)]
+        self.path = self.paths[0]
+        self.files = [_open_export_file(path) for path in self.paths]
+        self.file = self.files[0]
+        self.offsets = [-(-os.fstat(fd).st_size // _BLOCK) * _BLOCK for fd in self.files]
         # One line per tensor, appended once its bytes are written: what the
         # file holds is what the index lists, whatever happened to the process.
-        self.index = open(self.path.removesuffix(".bin") + ".idx", "a")
+        self.indices = [open(path.removesuffix(".bin") + ".idx", "a") for path in self.paths]
+        self.index = self.indices[0]
         self.capacity = capacity // _BLOCK * _BLOCK
-        self.arena = torch.empty(self.capacity, dtype=torch.uint8)
         self.stream = None
         if torch.cuda.is_available():
-            self.arena = self.arena.pin_memory()
+            self.arena = torch.empty(self.capacity, dtype=torch.uint8).pin_memory()
             self.stream = torch.cuda.Stream()
+        else:
+            raw = torch.empty(self.capacity + _BLOCK, dtype=torch.uint8)
+            pad = (-raw.data_ptr()) % _BLOCK
+            self.arena = raw[pad : pad + self.capacity]
+            self._arena_backing = raw
         self.bytes = memoryview(self.arena.numpy())
         self.head = 0
-        # Regions not yet on disk, oldest first: [start, room, file offset, copied, records].
+        self.next_shard = 0
+        # Regions not yet reclaimed from the ring, oldest first:
+        # [start, room, file offset, copied, records, shard, written].
         self.pending: deque[list] = deque()
+        # Per-shard write queues preserving offset order within each file.
+        self.shard_queues: list[deque[list]] = [deque() for _ in range(self.shards)]
         # Tensors copied on the device and waiting for the drain: (entry, tensor, event).
         self.staged: deque[tuple] = deque()
         self.staging, self.staged_bytes = staging, 0
         self.changed = threading.Condition()
         self.error: Optional[BaseException] = None
-        for stage in (self._drain, self._write):
-            threading.Thread(target=self._guard, args=(stage,), daemon=True, name=f"nnsight-export{stage.__name__}").start()
+        threading.Thread(target=self._guard, args=(self._drain,), daemon=True, name="nnsight-export_drain").start()
+        for shard in range(self.shards):
+            threading.Thread(
+                target=self._guard,
+                args=(lambda s=shard: self._write(s),),
+                daemon=True,
+                name=f"nnsight-export_write_{shard}",
+            ).start()
+
+    @property
+    def offset(self) -> int:
+        return self.offsets[0]
+
+    @offset.setter
+    def offset(self, value: int) -> None:
+        self.offsets[0] = value
 
     def _reserve(self, room: int) -> Optional[int]:
         """Where ``room`` bytes fit in the ring now, or ``None`` while they do not."""
@@ -143,17 +186,22 @@ class Store:
         with self.changed:
             found: list = []
             self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
-            records, offset = [], self.offset
+            shard = self.next_shard
+            self.next_shard = (shard + 1) % self.shards
+            path = self.paths[shard]
+            base_offset = self.offsets[shard]
+            records, offset = [], base_offset
             for shape, count in zip(shapes, counts):
-                records.append({"file": self.path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags})
+                records.append({"file": path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags})
                 offset += count * item
-            entry = [found[-1], room, self.offset, False, records]
+            entry = [found[-1], room, base_offset, False, records, shard, False]
             self.pending.append(entry)
+            self.shard_queues[shard].append(entry)
             self.head = entry[0] + room
             # The ring is reused, and a region is written whole: without this the
             # bytes after the tensors would be an earlier request's.
             self.arena[entry[0] + size : entry[0] + room].zero_()
-            self.offset += room
+            self.offsets[shard] += room
             if packed.is_cuda:
                 self._wait(lambda: self.staged_bytes == 0 or self.staged_bytes + size <= self.staging)
                 self.staged_bytes += size
@@ -203,34 +251,69 @@ class Store:
                 self.staged_bytes -= size
                 self.changed.notify_all()
 
-    def _write(self) -> None:
+    def _write(self, shard: int = 0) -> None:
+        queue = self.shard_queues[shard]
+        fd = self.files[shard]
+        index = self.indices[shard]
         while True:
             with self.changed:
-                while not (self.pending and self.pending[0][3]):
+                while not (queue and queue[0][3]):
                     self.changed.wait()
-                # Every copied region that follows the first one in the ring goes in one write.
-                start, room, offset, _, _ = self.pending[0]
-                count, end = 1, start + room
-                while count < len(self.pending) and self.pending[count][3] and self.pending[count][0] == end:
-                    end += self.pending[count][1]
+                # Every copied region in this shard that is contiguous in both ring and file goes in one write.
+                start, room, offset, _, _, _, _ = queue[0]
+                count, end, file_end = 1, start + room, offset + room
+                while (
+                    count < len(queue)
+                    and queue[count][3]
+                    and queue[count][0] == end
+                    and queue[count][2] == file_end
+                ):
+                    end += queue[count][1]
+                    file_end += queue[count][1]
                     count += 1
             data = self.bytes[start:end]
             while data:
-                written = os.pwrite(self.file, data, offset)
+                written = os.pwrite(fd, data, offset)
                 data, offset = data[written:], offset + written
             with self.changed:
                 for _ in range(count):
-                    for record in self.pending.popleft()[4]:
-                        self.index.write(json.dumps(record) + "\n")
+                    entry = queue.popleft()
+                    entry[6] = True
+                    for record in entry[4]:
+                        index.write(json.dumps(record) + "\n")
+                while self.pending and self.pending[0][6]:
+                    self.pending.popleft()
                 self.changed.notify_all()
 
     def flush(self) -> None:
-        """Return once every tensor handed to `put` is in the file."""
+        """Return once every tensor handed to `put` is in the file(s)."""
         with self.changed:
             self._wait(lambda: not self.pending)
-            self.index.flush()
-        os.fsync(self.file)
-        os.fsync(self.index.fileno())
+            for index in self.indices:
+                index.flush()
+        if self.shards == 1:
+            os.fsync(self.files[0])
+            os.fsync(self.indices[0].fileno())
+            return
+        errors: list[BaseException] = []
+
+        def _sync(fd: int, idx_fd: int) -> None:
+            try:
+                os.fsync(fd)
+                os.fsync(idx_fd)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_sync, args=(fd, idx.fileno()))
+            for fd, idx in zip(self.files, self.indices)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
 
 
 _store: Optional[Store] = None
@@ -249,10 +332,18 @@ def put(packed: torch.Tensor, shapes: list[list[int]], **tags: Any) -> list[Opti
         return [None] * len(shapes)
     global _store
     if _store is None:
+        try:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            pp_size = max(1, get_pp_group().world_size)
+        except Exception:
+            pp_size = 1
+        default_shards = min(8, max(4, 8 // pp_size))
         _store = Store(
             os.environ[EXPORT_DIR],
             int(os.environ.get(EXPORT_BUFFER, 4 << 30)),
             int(os.environ.get(EXPORT_STAGING, 2 << 30)),
+            shards=int(os.environ.get(EXPORT_SHARDS, default_shards)),
         )
     return _store.put_batch(packed, shapes, **tags)
 
