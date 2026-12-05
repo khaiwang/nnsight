@@ -115,14 +115,14 @@ def to_host(value: Any) -> Any:
 class BackwardChannel:
     """Point-to-point asynchronous backward channel from the last PP stage to earlier stages.
 
-    Uses one dedicated 2-rank Gloo process group and one daemon sender thread
-    per earlier stage on the last rank. Sending stages any CUDA tensors once
-    into pinned host memory on a side CUDA stream (completing independently of
-    the receiver, so device-wide ``torch.cuda.synchronize()`` can never
-    deadlock on an unmatched send) and enqueues destination-filtered payloads
-    with monotonic sequence numbers for each waiter's sender thread using
-    ``encode`` / ``decode``. Earlier stages only receive lazily when a
-    scheduled step needs the deferred backward payload.
+    Uses one dedicated 2-rank Gloo process group per ``(dst, last)`` pair, a
+    daemon sender thread per destination on the last rank, and a daemon receiver
+    thread on each earlier rank. Because the earlier rank's receiver thread is
+    always posted in ``dist.recv``, the last rank's ``dist.send`` completes
+    immediately even if the engine goes idle after a request finishes (avoiding
+    Gloo send timeouts and retaining zero pinned buffers on the sender). Only
+    the main thread's blocking ``recv()`` enforces ``TIMEOUT_S`` while actively
+    waiting for an expected payload.
     """
 
     def __init__(
@@ -143,23 +143,37 @@ class BackwardChannel:
         self._threads: dict[int, threading.Thread] = {}
         self._send_seq: dict[int, int] = {dst: 0 for dst in range(self.last)}
         self._recv_seq: int = 0
+        self._inbox: queue.Queue = queue.Queue()
+        self._recv_thread: Optional[threading.Thread] = None
+        self._closed = threading.Event()
         self._err_lock = threading.Lock()
         self._error: Optional[BaseException] = None
-        if self.local_rank == self.last and self.world > 1:
-            for dst in range(self.last):
-                group = self.cpu_groups.get(dst)
-                if group is None:
-                    continue
-                q: queue.Queue = queue.Queue()
-                self._queues[dst] = q
-                thread = threading.Thread(
-                    target=self._sender_loop,
-                    args=(dst, group, q),
-                    daemon=True,
-                    name=f"nnsight-pp-bwd-{dst}",
-                )
-                thread.start()
-                self._threads[dst] = thread
+        if self.world > 1:
+            if self.local_rank == self.last:
+                for dst in range(self.last):
+                    group = self.cpu_groups.get(dst)
+                    if group is None:
+                        continue
+                    q: queue.Queue = queue.Queue()
+                    self._queues[dst] = q
+                    thread = threading.Thread(
+                        target=self._sender_loop,
+                        args=(dst, group, q),
+                        daemon=True,
+                        name=f"nnsight-pp-bwd-send-{dst}",
+                    )
+                    thread.start()
+                    self._threads[dst] = thread
+            else:
+                group = self.cpu_groups.get(self.local_rank)
+                if group is not None:
+                    self._recv_thread = threading.Thread(
+                        target=self._receiver_loop,
+                        args=(group,),
+                        daemon=True,
+                        name=f"nnsight-pp-bwd-recv-{self.local_rank}",
+                    )
+                    self._recv_thread.start()
 
     def _set_error(self, exc: BaseException) -> None:
         with self._err_lock:
@@ -181,8 +195,8 @@ class BackwardChannel:
                 header, blob = encode(payload)
             except BaseException as exc:
                 self._set_error(exc)
-                # Send an error sentinel so a blocked receiver wakes up and raises
-                # instead of hanging forever in dist.recv.
+                # Send an error sentinel so a waiting receiver wakes up and raises
+                # instead of waiting until TIMEOUT_S.
                 try:
                     err_hdr, err_blob = encode({"seq": seq, "error": f"{type(exc).__name__}: {exc}"})
                     dist.send(err_hdr, dst=dst_global, group=group)
@@ -195,6 +209,23 @@ class BackwardChannel:
                 dist.send(blob, dst=dst_global, group=group)
             except BaseException as exc:
                 self._set_error(exc)
+                return
+
+    def _receiver_loop(self, group: Any) -> None:
+        src_global = self.ranks[self.last]
+        while not self._closed.is_set():
+            try:
+                header = torch.empty(2, dtype=torch.int64)
+                dist.recv(header, src=src_global, group=group)
+                meta_nbytes, data_nbytes = int(header[0].item()), int(header[1].item())
+                if meta_nbytes < 0:
+                    return
+                blob = torch.empty(_aligned(meta_nbytes) + data_nbytes, dtype=torch.uint8)
+                dist.recv(blob, src=src_global, group=group)
+                self._inbox.put(("DATA", meta_nbytes, blob))
+            except BaseException as exc:
+                if not self._closed.is_set():
+                    self._inbox.put(("ERR", exc, None))
                 return
 
     def _check_error(self) -> None:
@@ -278,16 +309,11 @@ class BackwardChannel:
         """Stage and enqueue a non-blocking send of ``entries`` to ``dst_local``."""
         self.send_many([dst_local], entries)
 
-    def recv(self, src_local: int, device: Optional[torch.device] = None) -> list[tuple]:
-        """Receive one deferred backward payload from ``src_local``."""
-        target_device = self.device if device is None else device
-        src_global = self.ranks[src_local]
-        group = self.cpu_groups[self.local_rank]
-        header = torch.empty(2, dtype=torch.int64)
-        dist.recv(header, src=src_global, group=group)
-        meta_nbytes, data_nbytes = int(header[0].item()), int(header[1].item())
-        blob = torch.empty(_aligned(meta_nbytes) + data_nbytes, dtype=torch.uint8)
-        dist.recv(blob, src=src_global, group=group)
+    def _unpack_inbox_item(self, item: tuple, target_device: torch.device) -> list[tuple]:
+        tag, first, second = item
+        if tag == "ERR":
+            raise RuntimeError(f"PP backward receiver failed: {first}") from first
+        meta_nbytes, blob = first, second
         envelope = decode(blob, meta_nbytes)
         expected_seq = self._recv_seq
         actual_seq = envelope.get("seq")
@@ -315,13 +341,48 @@ class BackwardChannel:
             for kind, stg, req, ordinal, provider, payload in staged
         ]
 
+    def recv(self, src_local: int, device: Optional[torch.device] = None, timeout: Optional[float] = None) -> list[tuple]:
+        """Receive one deferred backward payload from ``src_local`` (bounded by ``TIMEOUT_S``)."""
+        target_device = self.device if device is None else device
+        wait_s = TIMEOUT_S if timeout is None else timeout
+        try:
+            item = self._inbox.get(timeout=wait_s)
+        except queue.Empty as exc:
+            raise TimeoutError(
+                f"PP backward recv on stage {self.local_rank} timed out after {wait_s:.1f}s "
+                f"waiting for seq {self._recv_seq} from stage {src_local}"
+            ) from exc
+        return self._unpack_inbox_item(item, target_device)
+
+    def try_recv(self, device: Optional[torch.device] = None) -> Optional[list[tuple]]:
+        """Non-blockingly pop one already-arrived backward payload, or ``None``."""
+        try:
+            item = self._inbox.get_nowait()
+        except queue.Empty:
+            return None
+        target_device = self.device if device is None else device
+        return self._unpack_inbox_item(item, target_device)
+
     def close(self) -> None:
-        for q in self._queues.values():
-            q.put(None)
-        for thread in self._threads.values():
-            thread.join(timeout=2.0)
-        self._queues.clear()
-        self._threads.clear()
+        self._closed.set()
+        if self.local_rank == self.last:
+            for q in self._queues.values():
+                q.put(None)
+            for thread in self._threads.values():
+                thread.join(timeout=2.0)
+            # Send a negative-length stop header so each earlier stage's receiver thread exits cleanly.
+            stop_hdr = torch.tensor([-1, 0], dtype=torch.int64)
+            for dst, group in self.cpu_groups.items():
+                if group is not None and dst < self.last:
+                    try:
+                        dist.send(stop_hdr, dst=self.ranks[dst], group=group)
+                    except BaseException:
+                        pass
+            self._queues.clear()
+            self._threads.clear()
+        elif self._recv_thread is not None:
+            self._recv_thread.join(timeout=2.0)
+            self._recv_thread = None
 
 
 # ------------------------------------------------------ parameter and state replies
