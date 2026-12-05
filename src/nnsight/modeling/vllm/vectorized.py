@@ -685,6 +685,31 @@ def has_rows(value: Any) -> bool:
     return isinstance(value, Rows)
 
 
+def tensor_rows(value: Any) -> bool:
+    """Whether every per-token value in a request's part is held as tensors (not as export records)."""
+    if isinstance(value, (list, tuple)):
+        return all(tensor_rows(item) for item in value)
+    if isinstance(value, dict):
+        return all(tensor_rows(item) for item in value.values())
+    return not isinstance(value, Rows) or all(isinstance(piece, torch.Tensor) for piece in value.pieces)
+
+
+def cut(value: Any, start: int, stop: int) -> Any:
+    """A request's part with each per-token value's rows ``start:stop`` and nothing else.
+
+    The shape of the part is kept, so that `joined` lines the rows up with a
+    later part's; what is not per-token is left out (`joined` takes it from
+    the later part).
+    """
+    if isinstance(value, Rows):
+        return Rows([torch.cat(value.pieces)[start:stop].clone()])
+    if isinstance(value, (list, tuple)):
+        return type(value)(cut(item, start, stop) for item in value)
+    if isinstance(value, dict):
+        return {key: cut(item, start, stop) for key, item in value.items()}
+    return None
+
+
 def joined(earlier: Any, later: Any) -> Any:
     """What a request saved over two pieces of its prompt: its per-token rows from both, anything else from the later."""
     if isinstance(earlier, Rows) and isinstance(later, Rows):

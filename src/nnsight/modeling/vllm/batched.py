@@ -93,6 +93,9 @@ class BatchContext:
         # the end of their prompt (all of them, unless the runner says otherwise).
         self.pieces = False
         self.final = [True] * self.size
+        # Each request's prompt tokens computed before this step and after it,
+        # or None for a request past its prompt (the runner's `note_pieces`).
+        self.progress: list = [None] * self.size
 
     def _rows(self, tensor: torch.Tensor, dim: int) -> tuple:
         if tensor.shape[dim] != self.size:

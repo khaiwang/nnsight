@@ -86,12 +86,12 @@ class Engine:
         template = Mediator(compile(source, f"<{rid}>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": self.model, "tracer": self.tracer, **lcls})
         self.requests.register(rid, template, {}, batched=batched)
 
-    def arrive(self, req_id, edits=(), trace=None):
+    def arrive(self, req_id, edits=(), trace=None, tokens=None):
         extra = {"nnsight_registrations": list(edits)}
         if trace is not None:
             extra["nnsight_mediator"] = Mediator(compile(trace, f"<{req_id}>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": self.model})
         params = SimpleNamespace(eos_token_id=None, extra_args=extra)
-        self.requests.add([SimpleNamespace(req_id=req_id, sampling_params=params)], {})
+        self.requests.add([SimpleNamespace(req_id=req_id, sampling_params=params, prompt_token_ids=tokens, prefill_token_ids=None)], {})
 
     def step(self, spans, x):
         self.interleaver.mediators = []

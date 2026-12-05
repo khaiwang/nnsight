@@ -42,7 +42,8 @@ from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unw
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batched import BatchContext, GroupMediator, span_of
-from ..vectorized import NeedsWholePrompt, VectorMediator, has_rows, joined, plain, split
+from ..prefix_store import PrefixStore
+from ..vectorized import NeedsWholePrompt, VectorMediator, has_rows, joined, plain, split, tensor_rows
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -95,7 +96,7 @@ class Request:
     is the token id that ends the request (see ``_finish_erred``).
     """
 
-    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos", "groups", "shelf")
+    __slots__ = ("id", "stem", "engine_id", "index", "mediator", "copies", "harvested", "error", "eos", "groups", "shelf", "tokens")
 
     def __init__(self, request_id: str) -> None:
         self.id = request_id
@@ -119,6 +120,7 @@ class Request:
         # group worker rather than a copy of their own, and what they sent it.
         self.groups: list[str] = []
         self.shelf: dict[str, dict] = {}
+        self.tokens: list[int] | None = None
 
     def named(self, ids) -> bool:
         """Whether ``ids`` (the engine's, or the scheduler's) name this request."""
@@ -235,10 +237,13 @@ class Requests:
         # or marked by the install check): their requests skip the prefix cache
         # and are not split, so their blocks run as on an engine without pieces.
         self.whole: set[str] = set()
-        # Whether the engine serves a prompt's prefix from the cache: those
-        # tokens never run, so a value saved for every token would come back
-        # without them (`deliver`).
-        self.cached = False
+        # On an engine that serves a prompt's prefix from the cache, the rows
+        # saved for every token of the prefixes computed so far: a cached
+        # token never runs, so its rows are read from here (`deliver`).
+        self.store: PrefixStore | None = None
+        # For the step being scoped, each prefilling request's prompt tokens
+        # computed before the step and after it (`note_pieces`).
+        self.progress: dict[str, tuple[int, int]] = {}
         self.groups: list = []
         self.serial = 0
         self.device = device
@@ -314,6 +319,8 @@ class Requests:
             request = self.requests[data.req_id] = Request(data.req_id)
             params = data.sampling_params
             request.eos = None if params is None else params.eos_token_id
+            # The tokens the engine prefills, cached ones included (`deliver`).
+            request.tokens = data.prefill_token_ids or data.prompt_token_ids
             extra_args = getattr(params, "extra_args", None) or {}
             # Which installed blocks this request runs: all of them, unless it
             # named the ones it wants — then those, plus every block installed
@@ -348,7 +355,7 @@ class Requests:
                     # Batched: run by each step's group worker (see `scope`).
                     request.groups.append(registration_id)
                     # "partial": what a vectorized edit saved on the pieces of a split prompt so far.
-                    request.shelf[registration_id] = {"saves": {}, "error": None, "partial": {}}
+                    request.shelf[registration_id] = {"saves": {}, "error": None, "partial": {}, "seeded": set()}
                     continue
                 # A scope of its own, down to the containers bound outside the
                 # block: otherwise every request appends to one list, and each
@@ -433,6 +440,11 @@ class Requests:
             for row, request_id in enumerate(batch.req_ids)
             if batch.num_computed_prefill_tokens_np[row] + int(batch.num_scheduled_tokens[row]) < int(batch.prefill_len_np[row])
         }
+        self.progress = {
+            request_id: (int(before), min(int(before) + int(batch.num_scheduled_tokens[row]), int(batch.prefill_len_np[row])))
+            for row, (request_id, before) in enumerate(zip(batch.req_ids, batch.num_computed_prefill_tokens_np))
+            if before < batch.prefill_len_np[row]
+        }
 
     def workers(self) -> list:
         """Every worker this engine is carrying, traced and registered alike."""
@@ -503,6 +515,7 @@ class Requests:
             batch = BatchContext(requests, spans, self.state[registration_id], self.device)
             batch.pieces = self.pieces and registration_id not in self.whole
             batch.final = [request.id not in self.partial for request in requests]
+            batch.progress = [self.progress.get(request.id) for request in requests]
             kind = GroupMediator if steps is None else functools.partial(VectorMediator, steps=steps)
             mediator = kind(
                 self.templates[registration_id], registration_id, requests, batch,
@@ -692,23 +705,36 @@ class Requests:
         (``joined``). Until that piece its values wait on its shelf.
         """
         for name, value in _saved(group).items():
-            for request, part, final in zip(group.members, split(value, group.batch, mark=True), group.batch.final):
+            parts = split(value, group.batch, mark=True)
+            for request, part, final, progress in zip(group.members, parts, group.batch.final, group.batch.progress):
                 shelf = request.shelf.get(group.registration)
                 if shelf is None:
                     continue
-                if self.cached and group.registration not in self.whole and has_rows(part):
-                    # The pieces of a split prompt all run and are joined below;
-                    # a cached prefix never runs, so its rows would be missing.
-                    shelf["error"] = shelf["error"] or capture_exception(
-                        NeedsWholePrompt(
-                            f"`{name}` holds a value for every token of a request, on an engine with prefix "
-                            "caching: the tokens of a cached prefix never run, so their rows would be missing. "
-                            "This edit needs whole prompts: install it with model.edit(vectorized=True, cache=False)."
-                        )
-                    )
-                    continue
                 if name in shelf["partial"]:
                     part = joined(shelf["partial"].pop(name), part)
+                # The pieces of a split prompt all run and are joined above. A
+                # cached prefix never runs: its rows are the ones kept when it
+                # was first computed (``..prefix_store``).
+                if self.store is not None and progress is not None and group.registration not in self.whole and has_rows(part):
+                    before, after = progress
+                    scope = (group.registration, name, tuple(sorted([*request.groups, *request.copies])))
+                    seed = self.store.get(scope, request.tokens, before) if before and name not in shelf["seeded"] else None
+                    if not tensor_rows(part) or (before and name not in shelf["seeded"] and seed is None):
+                        shelf["error"] = shelf["error"] or capture_exception(
+                            NeedsWholePrompt(
+                                f"`{name}` holds a value for every token of a request, on an engine with prefix "
+                                "caching: the tokens of a cached prefix never run, and their rows are "
+                                + ("kept only for values saved as tensors, not for exports. " if not tensor_rows(part) else
+                                   f"not among the ones kept for this prompt's first {before} tokens "
+                                   "(a prefix that reaches into generated tokens is not kept). ")
+                                + "This edit needs whole prompts: install it with model.edit(vectorized=True, cache=False)."
+                            )
+                        )
+                        continue
+                    if seed is not None:
+                        part = joined(seed, part)
+                    shelf["seeded"].add(name)
+                    self.store.put(scope, request.tokens, after, part)
                 if not final:
                     shelf["partial"][name] = part
                     continue
@@ -891,7 +917,8 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self.nnsight_requests.pieces = (
             self.vllm_config.scheduler_config.enable_chunked_prefill or self.vllm_config.cache_config.enable_prefix_caching
         )
-        self.nnsight_requests.cached = self.vllm_config.cache_config.enable_prefix_caching
+        if self.vllm_config.cache_config.enable_prefix_caching:
+            self.nnsight_requests.store = PrefixStore(self.vllm_config.cache_config.block_size)
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
         self._pipeline_wait_bwd: bool = False

@@ -792,18 +792,36 @@ def test_the_scheduler_holds_a_whole_prompt_until_it_fits():
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("whole", [False, True], ids=["shares_the_cache", "given_whole_prompts"])
-def test_a_save_of_every_token_needs_whole_prompts_where_a_prefix_may_be_cached(monkeypatch, whole):
+def test_rows_of_a_cached_prefix_come_from_the_request_that_computed_it(monkeypatch):
+    from nnsight.modeling.vllm.prefix_store import PrefixStore
+
     engine = Engine(monkeypatch)
-    engine.requests.pieces = engine.requests.cached = True
+    engine.requests.pieces = True
+    engine.requests.store = PrefixStore(block=4)
     source = H + "acts = nnsight.save(h.clone())\nlast = nnsight.save(h[-1].clone())\n"
     block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
-    engine.requests.register("edit", block, {}, vectorized=True, whole=whole)
-    engine.arrive("a", edits=["edit"])
-    engine.step([("a", 3)], torch.randn(3, D))
-    (taken,) = engine.finish("a")["a"].harvested.values()
-    if whole:
-        assert taken["error"] is None and taken["saves"]["acts"].shape == (3, D)
-    else:
-        assert taken["error"]["type_name"] == "NeedsWholePrompt" and "`acts`" in taken["error"]["message"]
-        assert taken["saves"]["last"].shape == (D,)  # a last-token value is always computed
+    engine.requests.register("edit", block, {}, vectorized=True)
+
+    def run(request_id, tokens, cached):
+        """One prefill step of a ten-token prompt whose first ``cached`` tokens do not run."""
+        engine.arrive(request_id, edits=["edit"], tokens=tokens)
+        engine.requests.progress = {request_id: (cached, 10)}
+        engine.step([(request_id, 10 - cached)], torch.randn(10 - cached, D))
+        (taken,) = engine.finish(request_id)[request_id].harvested.values()
+        return taken
+
+    shared = list(range(100, 108))
+    first = run("first", shared + [1, 2], cached=0)
+    assert first["error"] is None and first["saves"]["acts"].shape == (10, D)
+
+    # The same eight tokens, served from the cache: their rows are the first request's.
+    second = run("second", shared + [3, 4], cached=8)
+    assert second["error"] is None and second["saves"]["acts"].shape == (10, D)
+    assert torch.equal(second["saves"]["acts"][:8], first["saves"]["acts"][:8])
+    assert not torch.equal(second["saves"]["acts"][8:], first["saves"]["acts"][8:])
+    assert second["saves"]["last"].shape == (D,)
+
+    # A cached prefix no request saved rows for (it reaches into generated tokens, say).
+    third = run("third", list(range(200, 210)), cached=8)
+    assert third["error"]["type_name"] == "NeedsWholePrompt" and "`acts`" in third["error"]["message"]
+    assert third["saves"]["last"].shape == (D,)  # a last-token value is always computed

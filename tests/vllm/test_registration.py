@@ -502,7 +502,7 @@ class TestPrefixCacheSalt:
         def arriving(request_id, extra_args):
             params = sampling()
             params.extra_args = extra_args
-            return SimpleNamespace(req_id=request_id, sampling_params=params)
+            return SimpleNamespace(req_id=request_id, sampling_params=params, prompt_token_ids=None, prefill_token_ids=None)
 
         requests.add(
             [
