@@ -39,9 +39,11 @@ VALUE = "value"  # a block's read, served on the owner
 ERROR = "error"  # the owner's block failed, or never served this value
 REQUEST = "request"  # a parameter or state read, answered from the module
 REPLY = "reply"
+BACKWARD = "backward"  # a step's later-stage values sent back to a waiting stage
 STOP = "stop"
 
 META = "nnsight.meta"  # the key a step's entries ride under in a tensor dictionary
+WAITERS = "nnsight.waiters"  # non-last stages needing this step's backward entries
 _TENSOR = "nnsight.t"  # prefix of the keys their tensors ride under
 
 
@@ -252,6 +254,7 @@ class Link:
         # Parameters and module states fetched from their owners (see Kept).
         self.kept = Kept()
         self._out: dict[int, queue.Queue] = {peer: queue.Queue() for peer in self.peers}
+        self._backward: dict[int, queue.Queue] = {peer: queue.Queue() for peer in self.peers}
         self._threads = []
         for peer in self.peers:
             for target in (self._send_loop, self._recv_loop):
@@ -292,6 +295,8 @@ class Link:
             self._answer(peer, envelope)
         elif kind == REPLY:
             self._file_reply(envelope["id"], envelope["ok"], envelope["value"])
+        elif kind == BACKWARD:
+            self._backward[peer].put(envelope["entries"])
         return False
 
     def _file_reply(self, request_id: int, ok: bool, value: Any) -> None:
@@ -350,6 +355,28 @@ class Link:
         if not ok:
             raise RemoteError(f"stage {peer} could not answer {provider!r}: {value}")
         return value
+
+    def send_backward(self, peer: int, entries: list[tuple]) -> None:
+        """Send a step's host-side backward entries to ``peer`` asynchronously."""
+        self._out[peer].put({"kind": BACKWARD, "entries": entries})
+
+    def recv_backward(
+        self,
+        peer: int,
+        device: Optional[torch.device] = None,
+        timeout: Optional[float] = None,
+    ) -> list[tuple]:
+        """Receive the next step's backward entries sent by ``peer``."""
+        wait = self.timeout if timeout is None else timeout
+        try:
+            entries = self._backward[peer].get(timeout=wait)
+        except queue.Empty:
+            raise RemoteError(
+                f"stage {self.rank} waited {wait:.0f}s for backward values from stage {peer}"
+            ) from None
+        if device is not None:
+            entries = tree_map(lambda t: t.to(device) if isinstance(t, torch.Tensor) else t, entries)
+        return entries
 
     def drop(self, req: str) -> None:
         """Forget what was kept for a finished request."""

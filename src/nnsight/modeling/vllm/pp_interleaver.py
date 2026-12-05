@@ -261,7 +261,11 @@ class PPInterleaver(VLLMInterleaver):
         and the stages between served (see `receive` for which those are),
         and a mark per request that the step is done, so a worker waiting for
         a value of it stops waiting."""
-        entries = self.outbox + self.relayed + [(ROUND, self.local_rank, req, 0, None, None) for req in reqs]
+        entries = (
+            self.outbox
+            + self.relayed
+            + [(ROUND, self.local_rank, req, self.rounds.get(req, 0) + 1, None, None) for req in reqs]
+        )
         self.outbox, self.relayed = [], []
         return entries
 
@@ -287,7 +291,7 @@ class PPInterleaver(VLLMInterleaver):
             elif kind == ERROR:
                 self.errors.setdefault(key, {})[provider] = payload
             elif kind == ROUND:
-                self.arrived[req] = self.arrived.get(req, 0) + 1
+                self.arrived[req] = max(self.arrived.get(req, 0) + 1, ordinal)
             if forward and (not last or stage > 0):
                 self.relayed.append((kind, stage, req, ordinal, provider, _clone(payload)))
 
