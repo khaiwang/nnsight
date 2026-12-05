@@ -186,7 +186,60 @@ def test_standalone_writer_propagates_errors_without_hanging(tmp_path):
         store._proc.wait()
         with pytest.raises(RuntimeError, match="exited unexpectedly|failed"):
             store.put(torch.ones(16))
-            store.flush()
+    finally:
+        store.close()
+
+
+def test_failed_copy_does_not_wedge_ring(tmp_path, monkeypatch):
+    store = Store(str(tmp_path), capacity=2 * 4096, standalone=True)
+    try:
+        real_region = store._region
+        boom = {"raised": False}
+
+        def flaky_region(start, tensor):
+            if not boom["raised"]:
+                boom["raised"] = True
+                raise MemoryError("simulated copy failure")
+            return real_region(start, tensor)
+
+        monkeypatch.setattr(store, "_region", flaky_region)
+        with pytest.raises(MemoryError, match="simulated copy failure"):
+            store.put(torch.ones(16))
+        # Ring must remain un-wedged across multiple subsequent wraps.
+        a = torch.full((100,), 1.0)
+        b = torch.full((100,), 2.0)
+        c = torch.full((100,), 3.0)
+        ra, rb, rc = store.put(a), store.put(b), store.put(c)
+        store.flush()
+        assert torch.equal(read(ra), a)
+        assert torch.equal(read(rb), b)
+        assert torch.equal(read(rc), c)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_direct_cuda_tensors_empty_strided_and_unflushed_close(tmp_path, standalone):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    store = Store(str(tmp_path), capacity=4 * 4096, shards=2, standalone=standalone)
+    try:
+        items = [
+            torch.randn(11, 37, dtype=torch.bfloat16, device="cuda"),
+            torch.empty(0, 37, dtype=torch.bfloat16, device="cuda"),
+            torch.randn(8, 16, dtype=torch.float16, device="cuda")[:, ::2],
+            torch.randn(5, 37, dtype=torch.float32, device="cuda"),
+        ] * 4
+        written = [store.put(t) for t in items]
+        store.flush()
+        for t, rec in zip(items, written):
+            assert torch.equal(read(rec), t.cpu())
+        # Verify strict per-shard .idx ordering (empty tensors never jump ahead of in-flight CUDA writes).
+        for shard_idx, path in enumerate(store.paths):
+            expected = [rec for i, rec in enumerate(written) if i % 2 == shard_idx]
+            assert records(path) == expected
+        # Queue an unflushed CUDA write and close immediately without flush: must not crash or leak.
+        store.put(torch.randn(16, 32, dtype=torch.bfloat16, device="cuda"))
     finally:
         store.close()
 

@@ -69,6 +69,8 @@ def write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write on IPC pipe")
         view = view[written:]
 
 
@@ -106,8 +108,26 @@ class ShardFileWriter:
         self.numa_cpus = numa_cpus
         self.on_done = on_done
         self.on_error = on_error
-        self.files = [open_export_file(path) for path in self.paths]
-        self.indices = [open(path.removesuffix(".bin") + ".idx", "a") for path in self.paths]
+        self.files: list[int] = []
+        self.indices: list[Any] = []
+        try:
+            for path in self.paths:
+                self.files.append(open_export_file(path))
+                self.indices.append(open(path.removesuffix(".bin") + ".idx", "a"))
+        except BaseException:
+            for index in self.indices:
+                try:
+                    index.close()
+                except OSError:
+                    pass
+            for fd in self.files:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self.files.clear()
+            self.indices.clear()
+            raise
         self.queues: list[deque[tuple[int, int, int, int, list[dict]]]] = [deque() for _ in range(self.shards)]
         self.inflight = 0
         self.closed = False
@@ -136,12 +156,17 @@ class ShardFileWriter:
         try:
             self._run_shard(shard)
         except BaseException as exc:
+            first_error = False
             with self.changed:
                 if self.error is None:
                     self.error = exc
+                    first_error = True
                 self.changed.notify_all()
-            if self.on_error is not None:
-                self.on_error(exc)
+            if first_error and self.on_error is not None:
+                try:
+                    self.on_error(exc)
+                except OSError:
+                    pass
 
     def _run_shard(self, shard: int) -> None:
         bind_cpus(self.numa_cpus)
@@ -155,7 +180,7 @@ class ShardFileWriter:
                 if self.error is not None or (not queue and self.closed):
                     return
                 # Coalesce consecutive writes that are contiguous in both ring and file.
-                seq0, start, room, offset, _ = queue[0]
+                _, start, room, offset, _ = queue[0]
                 count, end, file_end = 1, start + room, offset + room
                 while (
                     count < len(queue)
@@ -170,6 +195,8 @@ class ShardFileWriter:
             pos = offset
             while data:
                 written = os.pwrite(fd, data, pos)
+                if written <= 0:
+                    raise OSError("os.pwrite returned 0 bytes")
                 data = data[written:]
                 pos += written
             del data
@@ -177,11 +204,13 @@ class ShardFileWriter:
             if lines:
                 index.write(lines)
             seqs = [item[0] for item in batch]
+            # Notify completion BEFORE decrementing inflight so flush() waking on
+            # inflight == 0 is guaranteed to observe every preceding DONE ack.
+            if self.on_done is not None:
+                self.on_done(seqs)
             with self.changed:
                 self.inflight -= len(batch)
                 self.changed.notify_all()
-            if self.on_done is not None:
-                self.on_done(seqs)
 
     def flush(self) -> None:
         with self.changed:
@@ -215,12 +244,18 @@ class ShardFileWriter:
         if errors:
             raise errors[0]
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """Stop all shard threads and close files. Returns True if every thread exited."""
         with self.changed:
             self.closed = True
             self.changed.notify_all()
+        all_joined = True
         for t in self._threads:
             t.join(timeout=5.0)
+            if t.is_alive():
+                all_joined = False
+        if not all_joined:
+            return False
         for index in self.indices:
             try:
                 index.flush()
@@ -232,18 +267,30 @@ class ShardFileWriter:
                 os.close(fd)
             except OSError:
                 pass
+        return True
 
 
 def _serve_process() -> None:
-    # Keep fd 1 dedicated to stderr so stray prints can never corrupt the IPC pipe.
-    ack_fd = os.dup(1)
-    os.dup2(2, 1)
+    if len(sys.argv) < 2:
+        raise SystemExit("missing ack_fd argument")
     cmd_fd = 0
+    ack_fd = int(sys.argv[1])
     ack_lock = threading.Lock()
+    shutting_down = threading.Event()
+    error_sent = threading.Event()
 
-    def reply(msg: Any) -> None:
+    def reply(msg: Any, *, best_effort: bool = False) -> None:
         with ack_lock:
-            send_msg(ack_fd, msg)
+            try:
+                send_msg(ack_fd, msg)
+            except OSError:
+                if not (best_effort or shutting_down.is_set()):
+                    raise
+
+    def send_error(exc: BaseException) -> None:
+        if not error_sent.is_set():
+            error_sent.set()
+            reply(("ERROR", f"{type(exc).__name__}: {exc}"), best_effort=True)
 
     mm: Optional[mmap.mmap] = None
     mem_fd: Optional[int] = None
@@ -261,13 +308,14 @@ def _serve_process() -> None:
             paths,
             buf,
             numa_cpus=numa_cpus,
-            on_done=lambda seqs: reply(("DONE", seqs)),
-            on_error=lambda exc: reply(("ERROR", f"{type(exc).__name__}: {exc}")),
+            on_done=lambda seqs: reply(("DONE", seqs), best_effort=True),
+            on_error=send_error,
         )
         reply(("READY",))
         while True:
             msg = recv_msg(cmd_fd)
             if msg is None or msg[0] == "CLOSE":
+                shutting_down.set()
                 break
             op = msg[0]
             if op == "WRITE":
@@ -277,17 +325,17 @@ def _serve_process() -> None:
                 writer.flush()
                 reply(("FLUSHED",))
     except BaseException as exc:
-        try:
-            reply(("ERROR", f"{type(exc).__name__}: {exc}"))
-        except OSError:
-            pass
+        send_error(exc)
     finally:
+        shutting_down.set()
+        all_joined = True
         if writer is not None:
-            writer.close()
-        if buf is not None:
-            buf.release()
-        if mm is not None:
-            mm.close()
+            all_joined = writer.close()
+        if all_joined:
+            if buf is not None:
+                buf.release()
+            if mm is not None:
+                mm.close()
         if mem_fd is not None:
             try:
                 os.close(mem_fd)

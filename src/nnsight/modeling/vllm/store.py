@@ -43,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 import weakref
 from collections import deque
 from typing import Any, Callable, Optional
@@ -77,23 +78,50 @@ _cudart: Any = None
 
 
 def _get_cudart() -> Any:
+    """Resolve the CUDA runtime library already loaded by PyTorch (or versioned fallback)."""
     global _cudart
-    if _cudart is None:
-        lib = ctypes.CDLL("libcudart.so")
-        lib.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
-        lib.cudaHostRegister.restype = ctypes.c_int
-        lib.cudaHostUnregister.argtypes = [ctypes.c_void_p]
-        lib.cudaHostUnregister.restype = ctypes.c_int
-        lib.cudaMemcpyAsync.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_int,
-            ctypes.c_void_p,
-        ]
-        lib.cudaMemcpyAsync.restype = ctypes.c_int
-        _cudart = lib
-    return _cudart
+    if _cudart is not None:
+        return _cudart
+    # Probe the current process symbols first (RTLD_DEFAULT) so we bind to the
+    # exact libcudart PyTorch loaded rather than opening a second runtime or
+    # failing on pip wheel installs that ship only versioned libcudart.so.N.
+    candidates: tuple[Optional[str], ...] = (
+        None,
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so.11.0",
+        "libcudart.so",
+    )
+    last_err: Optional[BaseException] = None
+    for name in candidates:
+        try:
+            lib = ctypes.CDLL(name)
+            if not (
+                hasattr(lib, "cudaHostRegister")
+                and hasattr(lib, "cudaHostUnregister")
+                and hasattr(lib, "cudaMemcpyAsync")
+            ):
+                continue
+            lib.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+            lib.cudaHostRegister.restype = ctypes.c_int
+            lib.cudaHostUnregister.argtypes = [ctypes.c_void_p]
+            lib.cudaHostUnregister.restype = ctypes.c_int
+            lib.cudaMemcpyAsync.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+            lib.cudaMemcpyAsync.restype = ctypes.c_int
+            if hasattr(lib, "cudaDeviceGetPCIBusId"):
+                lib.cudaDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+                lib.cudaDeviceGetPCIBusId.restype = ctypes.c_int
+            _cudart = lib
+            return _cudart
+        except OSError as exc:
+            last_err = exc
+    raise OSError("could not locate libcudart symbols for CUDA export store") from last_err
 
 
 def _cuda_host_register(ptr: int, size: int) -> None:
@@ -128,7 +156,7 @@ def _gpu_numa_cpus() -> Optional[set[int]]:
         return None
     try:
         dev = torch.cuda.current_device()
-        cudart = ctypes.CDLL("libcudart.so")
+        cudart = _get_cudart()
         buf = ctypes.create_string_buffer(32)
         if cudart.cudaDeviceGetPCIBusId(buf, 32, dev) != 0:
             return None
@@ -205,6 +233,7 @@ class Store:
         self._closed = False
         self._cuda = torch.cuda.is_available()
         self._numa_cpus = _gpu_numa_cpus() if self._cuda else None
+        auto_standalone = standalone is None
         if standalone is None:
             standalone = self._cuda and os.environ.get(EXPORT_STANDALONE, "1") != "0"
         self.standalone = bool(standalone)
@@ -213,8 +242,9 @@ class Store:
         # [start, room, seq, written]
         self.pending: deque[list] = deque()
         self._pending_by_seq: dict[int, list] = {}
-        # CUDA D2H copies still in flight: (seq, event, gpu_copy, nbytes, write_msg)
-        self._inflight: deque[tuple[int, Any, torch.Tensor, int, tuple]] = deque()
+        # FIFO queue of writes waiting on D2H (or queued behind in-flight D2H
+        # to preserve strict .idx/offset ordering): (seq, event_or_none, gpu_copy_or_none, nbytes, write_msg)
+        self._inflight: deque[tuple[int, Any, Optional[torch.Tensor], int, tuple]] = deque()
 
         self._mem_fd: Optional[int] = None
         self._mmap: Optional[mmap.mmap] = None
@@ -223,26 +253,47 @@ class Store:
         self._proc: Optional[subprocess.Popen] = None
         self._cmd_fd: Optional[int] = None
         self._ack_fd: Optional[int] = None
+        self._ack_poller: Optional[Any] = None
         self._inproc_writer: Optional[ShardFileWriter] = None
         self.stream: Optional[torch.cuda.Stream] = None
+        self._lock = threading.RLock()
         self.changed = threading.Condition()
         self.error: Optional[BaseException] = None
+        self._atexit_cb: Optional[Callable[[], None]] = None
+
+        if self.capacity == 0:
+            # No slot can fit; leave uninitialized so put_batch raises ValueError cleanly.
+            return
 
         if self.standalone:
-            self._init_standalone()
+            try:
+                self._init_standalone()
+            except Exception as exc:
+                if not auto_standalone:
+                    raise
+                warnings.warn(
+                    f"standalone export writer unavailable ({exc}); falling back to in-process writer",
+                    RuntimeWarning,
+                )
+                self._closed = False
+                self.standalone = False
+                self._init_inprocess()
         else:
             self._init_inprocess()
-        atexit.register(_close_store_ref, weakref.ref(self))
+        ref = weakref.ref(self)
+        self._atexit_cb = lambda: _close_store_ref(ref)
+        atexit.register(self._atexit_cb)
 
     def _init_standalone(self) -> None:
-        alloc_size = max(self.capacity, _BLOCK)
+        alloc_size = self.capacity
         prev_aff = os.sched_getaffinity(0) if self._numa_cpus else None
         _bind_cpus(self._numa_cpus)
         try:
             # Anonymous shared memory fd: zero /dev/shm paths, zero resource_tracker
             # warnings, and kernel-guaranteed reclamation even on SIGKILL.
             if hasattr(os, "memfd_create"):
-                self._mem_fd = os.memfd_create("nnsight_export_ring")
+                flags = getattr(os, "MFD_CLOEXEC", 0)
+                self._mem_fd = os.memfd_create("nnsight_export_ring", flags)
             else:
                 tmp = tempfile.TemporaryFile()
                 self._mem_fd = os.dup(tmp.fileno())
@@ -264,37 +315,61 @@ class Store:
             _bind_cpus(prev_aff)
 
         self.bytes = memoryview(self._mmap)[:alloc_size]
+        ack_r: Optional[int] = None
+        ack_w: Optional[int] = None
         try:
+            # Dedicated IPC ack pipe (never shares fd 1 / stdout with sitecustomize or C prints).
+            ack_r, ack_w = os.pipe()
             self._proc = subprocess.Popen(
-                [sys.executable, _WRITER_SCRIPT],
+                [sys.executable, "-I", _WRITER_SCRIPT, str(ack_w)],
                 stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                pass_fds=(self._mem_fd,),
+                pass_fds=(self._mem_fd, ack_w),
                 close_fds=True,
+                start_new_session=True,
             )
-            assert self._proc.stdin is not None and self._proc.stdout is not None
+            os.close(ack_w)
+            ack_w = None
+            assert self._proc.stdin is not None
             self._cmd_fd = self._proc.stdin.fileno()
-            self._ack_fd = self._proc.stdout.fileno()
+            self._ack_fd = ack_r
+            ack_r = None
+            self._ack_poller = select.poll()
+            self._ack_poller.register(self._ack_fd, select.POLLIN)
             _send_msg(self._cmd_fd, ("INIT", self._mem_fd, alloc_size, self.paths, self._numa_cpus))
             reply = _recv_msg(self._ack_fd)
             if not reply or reply[0] != "READY":
                 raise RuntimeError(f"export writer failed to initialize: {reply!r}")
         except BaseException:
+            if ack_w is not None:
+                try:
+                    os.close(ack_w)
+                except OSError:
+                    pass
+            if ack_r is not None:
+                try:
+                    os.close(ack_r)
+                except OSError:
+                    pass
             self.close()
             raise
 
     def _init_inprocess(self) -> None:
+        alloc = self.capacity
         if self._cuda:
             prev_aff = os.sched_getaffinity(0) if self._numa_cpus else None
             _bind_cpus(self._numa_cpus)
             try:
-                self.arena = torch.empty(max(self.capacity, _BLOCK), dtype=torch.uint8, pin_memory=True)
+                # PyTorch's CachingHostAllocator guarantees 512-byte alignment,
+                # not 4096-byte O_DIRECT alignment; over-allocate by one block and slice.
+                raw = torch.empty(alloc + _BLOCK, dtype=torch.uint8, pin_memory=True)
+                pad = (-raw.data_ptr()) % _BLOCK
+                self.arena = raw[pad : pad + alloc]
                 self.arena.zero_()
+                self._arena_backing = raw
             finally:
                 _bind_cpus(prev_aff)
             self.stream = torch.cuda.Stream()
         else:
-            alloc = max(self.capacity, _BLOCK)
             raw = torch.empty(alloc + _BLOCK, dtype=torch.uint8)
             pad = (-raw.data_ptr()) % _BLOCK
             self.arena = raw[pad : pad + alloc]
@@ -370,6 +445,9 @@ class Store:
             raise err
         raise RuntimeError(f"unexpected export writer message: {msg!r}")
 
+    def _ack_readable(self) -> bool:
+        return self._ack_poller is not None and bool(self._ack_poller.poll(0))
+
     def _reap_acks(self, block: bool = False) -> None:
         self._check_error()
         if not self.standalone:
@@ -377,13 +455,31 @@ class Store:
         assert self._ack_fd is not None
         if block:
             self._handle_ack(_recv_msg(self._ack_fd))
-        while select.select([self._ack_fd], [], [], 0.0)[0]:
+        while self._ack_readable():
             self._handle_ack(_recv_msg(self._ack_fd))
+
+    def _send_cmd(self, msg: tuple) -> None:
+        assert self._cmd_fd is not None
+        # Drain ready acks before writing to cmd_fd so the bidirectional pipes
+        # can never fill and deadlock against an error or burst of DONE messages.
+        self._reap_acks(block=False)
+        try:
+            _send_msg(self._cmd_fd, msg)
+        except OSError as exc:
+            # Surface the child's ERROR message (or unexpected exit) rather than a raw BrokenPipeError.
+            try:
+                self._reap_acks(block=False)
+                if self._ack_fd is not None:
+                    self._handle_ack(_recv_msg(self._ack_fd))
+            except RuntimeError:
+                raise
+            err = RuntimeError("the export store writer process exited unexpectedly")
+            self.error = err
+            raise err from exc
 
     def _submit_write(self, write_msg: tuple) -> None:
         if self.standalone:
-            assert self._cmd_fd is not None
-            _send_msg(self._cmd_fd, write_msg)
+            self._send_cmd(write_msg)
         else:
             assert self._inproc_writer is not None
             _, seq, start, room, offset, shard, recs = write_msg
@@ -392,11 +488,12 @@ class Store:
     def _reap_inflight(self, block_one: bool = False, block_all: bool = False) -> None:
         while self._inflight:
             seq, ev, copy, size, write_msg = self._inflight[0]
-            if block_all or block_one:
-                ev.synchronize()
-                block_one = False
-            elif not ev.query():
-                break
+            if ev is not None:
+                if block_all or block_one:
+                    ev.synchronize()
+                    block_one = False
+                elif not ev.query():
+                    break
             self._inflight.popleft()
             del copy
             self.staged_bytes -= size
@@ -447,30 +544,81 @@ class Store:
         **tags: Any,
     ) -> list[dict]:
         """Take several tensors laid end to end in ``packed``; return one record each."""
-        item = packed.element_size()
-        size = packed.numel() * item
-        room = max(-(-size // _BLOCK) * _BLOCK, _BLOCK)
-        if room > self.capacity:
-            raise ValueError(f"a {size}-byte write does not fit the {self.capacity}-byte export buffer ({EXPORT_BUFFER})")
-        dtype, counts = str(packed.dtype), [math.prod(shape) for shape in shapes]
-        if sum(counts) != packed.numel():
-            raise ValueError(f"shapes {shapes} hold {sum(counts)} elements and the tensor has {packed.numel()}")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("the export store is closed")
+            item = packed.element_size()
+            size = packed.numel() * item
+            room = max(-(-size // _BLOCK) * _BLOCK, _BLOCK)
+            if room > self.capacity:
+                raise ValueError(
+                    f"a {size}-byte write does not fit the {self.capacity}-byte export buffer ({EXPORT_BUFFER})"
+                )
+            dtype, counts = str(packed.dtype), [math.prod(shape) for shape in shapes]
+            if sum(counts) != packed.numel():
+                raise ValueError(f"shapes {shapes} hold {sum(counts)} elements and the tensor has {packed.numel()}")
 
-        start = self._reserve_blocking(room)
-        shard = self.next_shard
-        self.next_shard = (shard + 1) % self.shards
-        path = self.paths[shard]
-        base_offset = self.offsets[shard]
-        recs, offset = [], base_offset
-        for i, (shape, count) in enumerate(zip(shapes, counts)):
-            rec = {"file": path, "offset": offset, "shape": list(shape), "dtype": dtype, **tags}
-            if _keys is not None:
-                rec["key"] = _keys[i]
-            recs.append(rec)
-            offset += count * item
-        seq = self._seq
-        self._seq += 1
-        entry = [start, room, seq, False]
+            # Perform fallible GPU staging/clone BEFORE reserving ring or offset state
+            # so a CUDA OOM leaves the ring and offsets completely intact.
+            gpu_copy: Optional[torch.Tensor] = None
+            ev_fwd: Optional[torch.cuda.Event] = None
+            if packed.is_cuda and size > 0:
+                while self.staged_bytes > 0 and self.staged_bytes + size > self.staging:
+                    self._reap_inflight(block_one=True)
+                gpu_copy = packed.clone(memory_format=torch.contiguous_format)
+                ev_fwd = torch.cuda.Event()
+                ev_fwd.record(torch.cuda.current_stream(packed.device))
+
+            start = self._reserve_blocking(room)
+            shard = self.next_shard
+            prev_head = self.head
+            base_offset = self.offsets[shard]
+            seq = self._seq
+            recs, offset = [], base_offset
+            for i, (shape, count) in enumerate(zip(shapes, counts)):
+                rec = {"file": self.paths[shard], "offset": offset, "shape": list(shape), "dtype": dtype, **tags}
+                if _keys is not None:
+                    rec["key"] = _keys[i]
+                recs.append(rec)
+                offset += count * item
+
+            # Zero padding bytes between tensors so reused ring slots never leak stale bytes.
+            if room > size:
+                self.arena[start + size : start + room].zero_()
+
+            write_msg = ("WRITE", seq, start, room, base_offset, shard, recs)
+            entry = [start, room, seq, False]
+
+            if gpu_copy is not None:
+                assert self.stream is not None and ev_fwd is not None
+                if self.stream.device != gpu_copy.device:
+                    self.stream = torch.cuda.Stream(device=gpu_copy.device)
+                self.stream.wait_event(ev_fwd)
+                _d2h_async(self._base_ptr + start, gpu_copy.data_ptr(), size, self.stream)
+                ev_done = torch.cuda.Event()
+                ev_done.record(self.stream)
+                self._commit_slot(entry, start + room, shard, room)
+                self.staged_bytes += size
+                self._inflight.append((seq, ev_done, gpu_copy, size, write_msg))
+                return recs
+
+            if size > 0:
+                self._region(start, packed).copy_(packed)
+            self._commit_slot(entry, start + room, shard, room)
+            # If earlier GPU transfers are still in flight, keep this write behind
+            # them in _inflight so .idx and file offsets stay strictly ordered.
+            if self._inflight:
+                self._inflight.append((seq, None, None, 0, write_msg))
+            else:
+                try:
+                    self._submit_write(write_msg)
+                except BaseException:
+                    self._rollback_slot(entry, prev_head, shard, base_offset)
+                    raise
+            return recs
+
+    def _commit_slot(self, entry: list, new_head: int, shard: int, room: int) -> None:
+        seq = entry[2]
         if self.standalone:
             self.pending.append(entry)
             self._pending_by_seq[seq] = entry
@@ -478,50 +626,46 @@ class Store:
             with self.changed:
                 self.pending.append(entry)
                 self._pending_by_seq[seq] = entry
-        self.head = start + room
+        self.head = new_head
+        self.next_shard = (shard + 1) % self.shards
         self.offsets[shard] += room
-        # Zero padding bytes between tensors so reused ring slots never leak stale bytes.
-        if room > size:
-            self.arena[start + size : start + room].zero_()
+        self._seq += 1
 
-        write_msg = ("WRITE", seq, start, room, base_offset, shard, recs)
-        if packed.is_cuda and size > 0:
-            while self.staged_bytes > 0 and self.staged_bytes + size > self.staging:
-                self._reap_inflight(block_one=True)
-            # Contiguous row-major GPU copy on forward stream, then async D2H on copy stream.
-            copy = packed.clone(memory_format=torch.contiguous_format)
-            ev_fwd = torch.cuda.Event()
-            ev_fwd.record()
-            assert self.stream is not None
-            self.stream.wait_event(ev_fwd)
-            _d2h_async(self._base_ptr + start, copy.data_ptr(), size, self.stream)
-            ev_done = torch.cuda.Event()
-            ev_done.record(self.stream)
-            self.staged_bytes += size
-            self._inflight.append((seq, ev_done, copy, size, write_msg))
-            return recs
-
-        if size > 0:
-            self._region(start, packed).copy_(packed)
-        self._submit_write(write_msg)
-        return recs
+    def _rollback_slot(self, entry: list, prev_head: int, shard: int, prev_offset: int) -> None:
+        seq = entry[2]
+        if self.standalone:
+            if self.pending and self.pending[-1] is entry:
+                self.pending.pop()
+            self._pending_by_seq.pop(seq, None)
+        else:
+            with self.changed:
+                if self.pending and self.pending[-1] is entry:
+                    self.pending.pop()
+                self._pending_by_seq.pop(seq, None)
+        self.head = prev_head
+        self.next_shard = shard
+        self.offsets[shard] = prev_offset
+        self._seq -= 1
 
     def flush(self) -> None:
         """Return once every tensor handed to ``put`` is durably in the file(s)."""
-        self._reap_inflight(block_all=True)
-        if self.standalone:
+        with self._lock:
+            if self._closed:
+                return
             self._check_error()
-            assert self._cmd_fd is not None and self._ack_fd is not None
-            _send_msg(self._cmd_fd, ("FLUSH",))
-            while True:
-                op = self._handle_ack(_recv_msg(self._ack_fd))
-                if op == "FLUSHED":
-                    break
-        else:
-            assert self._inproc_writer is not None
-            self._inproc_writer.flush()
-            with self.changed:
+            self._reap_inflight(block_all=True)
+            if self.standalone:
                 self._check_error()
+                assert self._ack_fd is not None
+                self._send_cmd(("FLUSH",))
+                while True:
+                    op = self._handle_ack(_recv_msg(self._ack_fd))
+                    if op == "FLUSHED":
+                        break
+            elif self._inproc_writer is not None:
+                self._inproc_writer.flush()
+                with self.changed:
+                    self._check_error()
 
     def __del__(self) -> None:
         try:
@@ -530,58 +674,98 @@ class Store:
             pass
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if self._proc is not None:
-            try:
-                if self._cmd_fd is not None:
-                    _send_msg(self._cmd_fd, ("CLOSE",))
-            except OSError:
-                pass
-            if self._proc.stdin is not None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._atexit_cb is not None:
                 try:
-                    self._proc.stdin.close()
+                    atexit.unregister(self._atexit_cb)
+                except Exception:
+                    pass
+                self._atexit_cb = None
+
+            # Wait for any in-flight D2H DMA on self.stream BEFORE unregistering
+            # CUDA host memory or unmapping the ring!
+            if self.stream is not None and self._inflight:
+                try:
+                    self.stream.synchronize()
+                except Exception:
+                    pass
+            self._inflight.clear()
+            self.staged_bytes = 0
+
+            if self._proc is not None:
+                # Signal EOF on cmd_fd first (non-blocking), drain ack_fd until
+                # child exits so shard threads never block on a full ack pipe,
+                # and only close ack_fd after the child terminates.
+                if self._proc.stdin is not None:
+                    try:
+                        self._proc.stdin.close()
+                    except OSError:
+                        pass
+                self._cmd_fd = None
+                if self._ack_fd is not None and self._ack_poller is not None:
+                    deadline = 5.0
+                    import time
+
+                    t_end = time.monotonic() + deadline
+                    while True:
+                        remaining = t_end - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        ready = self._ack_poller.poll(int(min(remaining, 0.1) * 1000))
+                        if not ready:
+                            if self._proc.poll() is not None:
+                                break
+                            continue
+                        try:
+                            if _recv_msg(self._ack_fd) is None:
+                                break
+                        except Exception:
+                            break
+                try:
+                    self._proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait()
+                if self._ack_fd is not None:
+                    try:
+                        os.close(self._ack_fd)
+                    except OSError:
+                        pass
+                self._proc = None
+                self._ack_fd = None
+                self._ack_poller = None
+
+            if self._inproc_writer is not None:
+                self._inproc_writer.close()
+                self._inproc_writer = None
+            if self._pinned_ptr is not None:
+                _cuda_host_unregister(self._pinned_ptr)
+                self._pinned_ptr = None
+            if hasattr(self, "arena"):
+                del self.arena
+            if hasattr(self, "_arena_backing"):
+                del self._arena_backing
+            if hasattr(self, "bytes"):
+                try:
+                    self.bytes.release()
+                except Exception:
+                    pass
+                del self.bytes
+            if self._mmap is not None:
+                try:
+                    self._mmap.close()
+                except Exception:
+                    pass
+                self._mmap = None
+            if self._mem_fd is not None:
+                try:
+                    os.close(self._mem_fd)
                 except OSError:
                     pass
-            if self._proc.stdout is not None:
-                try:
-                    self._proc.stdout.close()
-                except OSError:
-                    pass
-            try:
-                self._proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait()
-            self._proc = None
-            self._cmd_fd = None
-            self._ack_fd = None
-        if self._inproc_writer is not None:
-            self._inproc_writer.close()
-            self._inproc_writer = None
-        if self._pinned_ptr is not None:
-            _cuda_host_unregister(self._pinned_ptr)
-            self._pinned_ptr = None
-        if hasattr(self, "arena"):
-            del self.arena
-        if hasattr(self, "bytes"):
-            try:
-                self.bytes.release()
-            except Exception:
-                pass
-        if self._mmap is not None:
-            try:
-                self._mmap.close()
-            except Exception:
-                pass
-            self._mmap = None
-        if self._mem_fd is not None:
-            try:
-                os.close(self._mem_fd)
-            except OSError:
-                pass
-            self._mem_fd = None
+                self._mem_fd = None
 
 
 _store: Optional[Store] = None
