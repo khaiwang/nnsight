@@ -131,6 +131,7 @@ class BackwardChannel:
         ranks: list[int],
         local_rank: int,
         device: torch.device,
+        keepalive_s: float = 300.0,
     ) -> None:
         self.cpu_groups = dict(cpu_groups)
         self.ranks = list(ranks)
@@ -138,6 +139,7 @@ class BackwardChannel:
         self.world = len(self.ranks)
         self.last = self.world - 1
         self.device = device
+        self._keepalive_s = keepalive_s
         self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._queues: dict[int, queue.Queue] = {}
         self._threads: dict[int, threading.Thread] = {}
@@ -184,9 +186,25 @@ class BackwardChannel:
         if self.device.type == "cuda":
             torch.cuda.set_device(self.device)
         dst_global = self.ranks[dst_local]
+        keepalive_hdr = torch.tensor([-2, 0], dtype=torch.int64)
+        stop_hdr = torch.tensor([-1, 0], dtype=torch.int64)
         while True:
-            item = q.get()
+            try:
+                item = q.get(timeout=self._keepalive_s)
+            except queue.Empty:
+                # Periodic 16-byte heartbeat resets Gloo's per-op recv timeout
+                # across arbitrarily long idle periods without waking recv().
+                try:
+                    dist.send(keepalive_hdr, dst=dst_global, group=group)
+                except BaseException as exc:
+                    self._set_error(exc)
+                    return
+                continue
             if item is None:
+                try:
+                    dist.send(stop_hdr, dst=dst_global, group=group)
+                except BaseException:
+                    pass
                 return
             seq, event, payload = item
             try:
@@ -218,6 +236,8 @@ class BackwardChannel:
                 header = torch.empty(2, dtype=torch.int64)
                 dist.recv(header, src=src_global, group=group)
                 meta_nbytes, data_nbytes = int(header[0].item()), int(header[1].item())
+                if meta_nbytes == -2:
+                    continue
                 if meta_nbytes < 0:
                     return
                 blob = torch.empty(_aligned(meta_nbytes) + data_nbytes, dtype=torch.uint8)
@@ -366,18 +386,12 @@ class BackwardChannel:
     def close(self) -> None:
         self._closed.set()
         if self.local_rank == self.last:
+            # Enqueue stop sentinel so each sender thread itself sends [-1, 0]
+            # (single-writer per Gloo pair) and then exits cleanly.
             for q in self._queues.values():
                 q.put(None)
             for thread in self._threads.values():
                 thread.join(timeout=2.0)
-            # Send a negative-length stop header so each earlier stage's receiver thread exits cleanly.
-            stop_hdr = torch.tensor([-1, 0], dtype=torch.int64)
-            for dst, group in self.cpu_groups.items():
-                if group is not None and dst < self.last:
-                    try:
-                        dist.send(stop_hdr, dst=self.ranks[dst], group=group)
-                    except BaseException:
-                        pass
             self._queues.clear()
             self._threads.clear()
         elif self._recv_thread is not None:
