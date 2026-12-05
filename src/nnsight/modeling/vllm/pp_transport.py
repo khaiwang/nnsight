@@ -17,6 +17,7 @@ forward, request and reply over a gloo group, one message each way.
 
 from __future__ import annotations
 
+from collections import deque
 import os
 import pickle
 import queue
@@ -42,6 +43,7 @@ REPLY = "reply"
 STOP = "stop"
 
 META = "nnsight.meta"  # the key a step's entries ride under in a tensor dictionary
+WAITERS = "nnsight.waiters"  # earlier stages awaiting this step's backward payload
 _TENSOR = "nnsight.t"  # prefix of the keys their tensors ride under
 
 
@@ -109,6 +111,158 @@ def _cuda_device(value: Any) -> Optional[torch.device]:
 def to_host(value: Any) -> Any:
     """``value`` with every tensor copied to the host, on the calling thread's stream."""
     return tree_map(lambda t: t.detach().to("cpu", copy=True) if isinstance(t, torch.Tensor) else t, value)
+
+
+class BackwardChannel:
+    """Point-to-point asynchronous backward channel from the last PP stage to earlier stages.
+
+    Uses one dedicated 2-rank Gloo process group and one daemon sender thread
+    per earlier stage on the last rank. Sending copies any CUDA tensors to
+    pinned host memory on a side CUDA stream (completing independently of the
+    receiver, so device-wide ``torch.cuda.synchronize()`` can never deadlock on
+    an unmatched send) and queues the payload for the destination's sender
+    thread using ``encode`` / ``decode``. Earlier stages only receive lazily
+    when a scheduled step needs the deferred backward payload.
+    """
+
+    def __init__(
+        self,
+        cpu_groups: dict[int, Any],
+        ranks: list[int],
+        local_rank: int,
+        device: torch.device,
+    ) -> None:
+        self.cpu_groups = dict(cpu_groups)
+        self.ranks = list(ranks)
+        self.local_rank = local_rank
+        self.world = len(self.ranks)
+        self.last = self.world - 1
+        self.device = device
+        self.stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        self._queues: dict[int, queue.Queue] = {}
+        self._threads: dict[int, threading.Thread] = {}
+        self._error: Optional[BaseException] = None
+        if self.local_rank == self.last and self.world > 1:
+            for dst in range(self.last):
+                group = self.cpu_groups.get(dst)
+                if group is None:
+                    continue
+                q: queue.Queue = queue.Queue()
+                self._queues[dst] = q
+                thread = threading.Thread(
+                    target=self._sender_loop,
+                    args=(dst, group, q),
+                    daemon=True,
+                    name=f"nnsight-pp-bwd-{dst}",
+                )
+                thread.start()
+                self._threads[dst] = thread
+
+    def _sender_loop(self, dst_local: int, group: Any, q: queue.Queue) -> None:
+        dst_global = self.ranks[dst_local]
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                event, payload = item
+                if event is not None:
+                    event.synchronize()
+                header, blob = encode(payload)
+                dist.send(header, dst=dst_global, group=group)
+                dist.send(blob, dst=dst_global, group=group)
+        except BaseException as exc:
+            self._error = exc
+
+    def _check_error(self) -> None:
+        if self._error is not None:
+            err, self._error = self._error, None
+            raise RuntimeError(f"PP backward sender failed: {err}") from err
+
+    def send(self, dst_local: int, entries: list[tuple]) -> None:
+        """Stage any GPU tensors asynchronously on ``self.stream`` and enqueue a
+        non-blocking send of ``entries`` to ``dst_local``."""
+        self._check_error()
+        cuda_mask: list[bool] = []
+        has_cuda = False
+        event: Optional[torch.cuda.Event] = None
+
+        def stage(leaf: Any) -> Any:
+            nonlocal has_cuda
+            if not isinstance(leaf, torch.Tensor):
+                return leaf
+            if leaf.is_cuda:
+                has_cuda = True
+                cuda_mask.append(True)
+                src = leaf.detach().contiguous()
+                if src.numel() == 0:
+                    return torch.empty(src.shape, dtype=src.dtype)
+                host = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
+                host.copy_(src, non_blocking=True)
+                return host
+            cuda_mask.append(False)
+            return leaf.detach().clone()
+
+        if self.stream is not None:
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(self.stream):
+                staged = [
+                    (kind, stg, req, ordinal, provider, tree_map(stage, payload))
+                    for kind, stg, req, ordinal, provider, payload in entries
+                ]
+                if has_cuda:
+                    # Record stream usage on the source tensors before they can be reused.
+                    def mark(leaf: Any) -> Any:
+                        if isinstance(leaf, torch.Tensor) and leaf.is_cuda:
+                            leaf.record_stream(self.stream)
+                        return leaf
+
+                    for _, _, _, _, _, payload in entries:
+                        tree_map(mark, payload)
+                    event = torch.cuda.Event()
+                    event.record(self.stream)
+        else:
+            staged = [
+                (kind, stg, req, ordinal, provider, tree_map(stage, payload))
+                for kind, stg, req, ordinal, provider, payload in entries
+            ]
+
+        self._queues[dst_local].put((event, {"entries": staged, "cuda": cuda_mask}))
+
+    def recv(self, src_local: int, device: Optional[torch.device] = None) -> list[tuple]:
+        """Receive one deferred backward payload from ``src_local``."""
+        target_device = self.device if device is None else device
+        src_global = self.ranks[src_local]
+        group = self.cpu_groups[self.local_rank]
+        header = torch.empty(2, dtype=torch.int64)
+        dist.recv(header, src=src_global, group=group)
+        meta_nbytes, data_nbytes = int(header[0].item()), int(header[1].item())
+        blob = torch.empty(_aligned(meta_nbytes) + data_nbytes, dtype=torch.uint8)
+        dist.recv(blob, src=src_global, group=group)
+        envelope = decode(blob, meta_nbytes)
+        staged = envelope["entries"]
+        cuda_iter = iter(envelope["cuda"])
+
+        def restore(leaf: Any) -> Any:
+            if not isinstance(leaf, torch.Tensor):
+                return leaf
+            was_cuda = next(cuda_iter, False)
+            if was_cuda and target_device.type == "cuda":
+                return leaf.to(target_device, non_blocking=True)
+            return leaf
+
+        return [
+            (kind, stg, req, ordinal, provider, tree_map(restore, payload))
+            for kind, stg, req, ordinal, provider, payload in staged
+        ]
+
+    def close(self) -> None:
+        for q in self._queues.values():
+            q.put(None)
+        for thread in self._threads.values():
+            thread.join(timeout=2.0)
+        self._queues.clear()
+        self._threads.clear()
 
 
 # ------------------------------------------------------ parameter and state replies
