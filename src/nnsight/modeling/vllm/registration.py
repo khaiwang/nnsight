@@ -130,6 +130,10 @@ def bind_edits(prompt: Any, params: Any, installed: list["Registration"]) -> tup
     if not all(edit.cache for edit in active):
         parts["request"] = secrets.token_hex(16)
         params.skip_reading_prefix_cache = True
+    # Only a vectorized edit that shares the cache runs on part of a prompt;
+    # any other keeps its request's prompt in one step (see ``.scheduler``).
+    if not all(edit.cache and edit.vectorized for edit in active):
+        params.extra_args["nnsight_whole"] = True
     salt = hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
     return {**prompt, "cache_salt": salt}, params
 
@@ -276,11 +280,25 @@ class Registration:
 
     def install(self, payload: bytes) -> None:
         """Put the block on the engine. The seam a serve client replaces."""
-        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
+        rpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized, not self.cache)
 
     async def ainstall(self, payload: bytes) -> None:
         """`install`, awaited."""
-        await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized)
+        await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized, not self.cache)
+
+    def _needs_whole(self, outputs: list) -> bool:
+        """Whether the check run met something that needs the whole prompt (`vectorized.NeedsWholePrompt`).
+
+        The engine raises it only where a prompt may run in pieces, and only
+        for an edit still sharing the cache. Such an edit is then given whole
+        prompts: ``cache`` goes off here, so `bind_edits` marks its requests,
+        and the caller tells the workers.
+        """
+        errors = [getattr(output, "nnsight_error", None) for output in outputs]
+        if not self.cache or not any(error and error.get("type_name") == "NeedsWholePrompt" for error in errors):
+            return False
+        self.cache = False
+        return True
 
     def check(self) -> None:
         """Run a vectorized edit once on the engine before any request of the user's does.
@@ -300,6 +318,9 @@ class Registration:
             # The engine puts the field on an output only when the request's
             # blocks left something (a save or an error), as `VLLM._finish` reads it.
             outputs = self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked)
+            if self._needs_whole(outputs):
+                rpc(self.model, "nnsight_whole", self.id)
+                outputs = self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked)
             for output in outputs:
                 raise_deferred(getattr(output, "nnsight_error", None))
             self.produces_saves = self._uses_iter or any(bool(getattr(o, "saves", None)) for o in outputs)
@@ -315,6 +336,9 @@ class Registration:
         asked = {} if self.name is None else {"edits": [self.name]}
         try:
             outputs = await self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked)
+            if self._needs_whole(outputs):
+                await arpc(self.model, "nnsight_whole", self.id)
+                outputs = await self.model.generate(["a", "a b c d", "a b c d e f g"], max_tokens=2, temperature=0.0, **asked)
             for output in outputs:
                 raise_deferred(getattr(output, "nnsight_error", None))  # absent when the request left nothing, as in `check`
             self.produces_saves = self._uses_iter or any(bool(getattr(o, "saves", None)) for o in outputs)

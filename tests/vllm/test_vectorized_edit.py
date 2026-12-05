@@ -708,3 +708,102 @@ def test_what_needs_the_whole_prompt_is_refused_where_a_prompt_may_run_in_pieces
     engine.step([("a", 3)], torch.randn(3, D))
     (taken,) = engine.finish("a")["a"].harvested.values()
     assert message in taken["error"]["message"] and "chunked prefill or prefix caching" in taken["error"]["message"]
+    assert taken["error"]["type_name"] == "NeedsWholePrompt"
+
+
+# Requests that are served whole where a prompt may run in pieces.
+@torch.no_grad()
+def test_an_edit_given_whole_prompts_runs_what_needs_the_whole_prompt(monkeypatch):
+    def run(pieces, whole):
+        engine = Engine(monkeypatch)
+        engine.requests.pieces = pieces
+        source = loop("h[:] += h.norm(dim=-1).mean() * direction")
+        block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
+        engine.requests.register("edit", block, {}, vectorized=True, whole=whole)
+        engine.arrive("a", edits=["edit"])
+        torch.manual_seed(3)
+        out = engine.step([("a", 4)], torch.randn(4, D))
+        # A request that leaves no save and no error is dropped once harvested.
+        assert all(taken["error"] is None for request in engine.finish("a").values() for taken in request.harvested.values())
+        return out
+
+    assert torch.equal(run(pieces=True, whole=True), run(pieces=False, whole=False))
+
+
+def test_which_requests_need_their_whole_prompt(monkeypatch):
+    engine = Engine(monkeypatch)
+    for name, options in {
+        "pieces_ok": {"vectorized": True},
+        "whole_prompt": {"vectorized": True, "whole": True},
+        "per_step_group": {"batched": True},
+        "per_request": {},
+    }.items():
+        block = Mediator(compile(loop("h[:] += direction"), "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
+        engine.requests.register(name, block, {}, name=name, **options)
+        engine.arrive(name, edits=[name])
+    needs = {name: engine.requests.needs_whole(engine.requests.requests[name]) for name in engine.requests.requests}
+    assert needs == {"pieces_ok": False, "whole_prompt": True, "per_step_group": True, "per_request": True}
+
+
+def test_only_requests_of_piece_safe_edits_are_submitted_unmarked():
+    from vllm import SamplingParams
+
+    from nnsight.modeling.vllm.registration import Registration, bind_edits
+
+    def marked(**options):
+        _, params = bind_edits("prompt", SamplingParams(), [Registration(None, "id", **options)])
+        return bool(params.extra_args.get("nnsight_whole"))
+
+    assert not marked(vectorized=True)
+    assert marked(vectorized=True, cache=False)
+    assert marked(batched=True)
+    assert marked()
+    assert "nnsight_whole" not in (bind_edits("prompt", SamplingParams(), [])[1].extra_args or {})
+
+
+def test_the_scheduler_holds_a_whole_prompt_until_it_fits():
+    from types import SimpleNamespace
+
+    from vllm import SamplingParams
+
+    from nnsight.modeling.vllm.scheduler import held
+
+    def request(tokens, computed=0, whole=False):
+        params = SamplingParams(extra_args={"nnsight_whole": True} if whole else None)
+        return SimpleNamespace(
+            num_tokens=tokens, num_tokens_with_spec=tokens, num_output_placeholders=0, num_computed_tokens=computed, sampling_params=params
+        )
+
+    decoding = [request(41, computed=40) for _ in range(10)]  # one token each
+    mid_prompt = request(300, computed=100)  # a split prompt with 200 tokens to go
+    probe, behind, split = request(150, whole=True), request(20), request(500)
+
+    # 256 - 10 = 246 left: the probe fits, and what follows is split as vLLM splits it.
+    assert held(decoding, [probe, behind, split], 256) == []
+    # 256 - 10 - 200 = 46 left: the probe waits, and so does the request behind it.
+    assert held(decoding + [mid_prompt], [probe, behind], 256) == [probe, behind]
+    # A request ahead of the probe takes the room first.
+    assert held(decoding, [split, probe], 256) == [probe]
+    # A request with no mark is never held.
+    assert held(decoding + [mid_prompt], [split, behind], 256) == []
+    # A prompt no step can fit is let through: the runner gives that request its error.
+    too_long = request(300, whole=True)
+    assert held([], [too_long, behind], 256) == []
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("whole", [False, True], ids=["shares_the_cache", "given_whole_prompts"])
+def test_a_save_of_every_token_needs_whole_prompts_where_a_prefix_may_be_cached(monkeypatch, whole):
+    engine = Engine(monkeypatch)
+    engine.requests.pieces = engine.requests.cached = True
+    source = H + "acts = nnsight.save(h.clone())\nlast = nnsight.save(h[-1].clone())\n"
+    block = Mediator(compile(source, "<edit>", "exec"), {"torch": torch, "nnsight": nnsight}, {"model": engine.model, "tracer": engine.tracer, **constants()})
+    engine.requests.register("edit", block, {}, vectorized=True, whole=whole)
+    engine.arrive("a", edits=["edit"])
+    engine.step([("a", 3)], torch.randn(3, D))
+    (taken,) = engine.finish("a")["a"].harvested.values()
+    if whole:
+        assert taken["error"] is None and taken["saves"]["acts"].shape == (3, D)
+    else:
+        assert taken["error"]["type_name"] == "NeedsWholePrompt" and "`acts`" in taken["error"]["message"]
+        assert taken["saves"]["last"].shape == (D,)  # a last-token value is always computed

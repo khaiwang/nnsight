@@ -379,9 +379,12 @@ class VLLM(Remotable):
         # next, and vLLM discards the sample of every chunk but the last. Off
         # unless asked for; with it off a prompt that does not fit a step's token
         # budget waits for the next step rather than being split (vLLM raises
-        # the budget to max_model_len so one prompt always fits). A caller who
-        # turns it on is told, per request, when a prompt was chunked.
-        kwargs.setdefault("enable_chunked_prefill", False)
+        # the budget to max_model_len so one prompt always fits). With it on,
+        # nnsight's scheduler keeps doing that for the requests whose blocks
+        # need the whole prompt, and only the others are split (see
+        # `.scheduler`); a request that is split anyway is told so.
+        if kwargs.setdefault("enable_chunked_prefill", False):
+            kwargs.setdefault("scheduler_cls", "nnsight.modeling.vllm.scheduler.WholePromptScheduler")
         # A prefix-cached token is served from the KV cache without a forward
         # pass, so no hook fires for it and a block sees a short activation with
         # no error. A trace flags its own requests to be recomputed, but an
@@ -1277,7 +1280,8 @@ class VLLM(Remotable):
         for index, (mediator, param) in enumerate(zip(attached, params)):
             # Pass `tree=self` so envoys captured by each invoke's mediator serialize
             # as `Envoy:<path>` persistent IDs resolved on the worker's model tree.
-            param.extra_args = {"nnsight_mediator": dumps(mediator, tree=self)}
+            # A trace reads its prompt in one forward (see `.scheduler`).
+            param.extra_args = {"nnsight_mediator": dumps(mediator, tree=self), "nnsight_whole": True}
             named = getattr(param, "nnsight_named", frozenset())
             if "lora_request" not in named:
                 lora_requests[index] = trace_adapter

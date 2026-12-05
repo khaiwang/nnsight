@@ -42,7 +42,7 @@ from ....intervention.interleaver import Mediator, OutOfOrderError, dangling_unw
 from ....intervention.serialization import loads
 from ....tracing.tracer import _local, inc
 from ..batched import BatchContext, GroupMediator, span_of
-from ..vectorized import VectorMediator, joined, plain, split
+from ..vectorized import NeedsWholePrompt, VectorMediator, has_rows, joined, plain, split
 from ..batching import VLLMBatcher
 from ....intervention.coalesce import Coalescer
 from ..coalesce import COALESCE, coalesce_enabled, tokenwise
@@ -231,6 +231,14 @@ class Requests:
         # requests' pieces do not reach the end of their prompt (`note_pieces`).
         self.pieces = False
         self.partial: set[str] = set()
+        # The installed edits that get whole prompts (`model.edit(cache=False)`,
+        # or marked by the install check): their requests skip the prefix cache
+        # and are not split, so their blocks run as on an engine without pieces.
+        self.whole: set[str] = set()
+        # Whether the engine serves a prompt's prefix from the cache: those
+        # tokens never run, so a value saved for every token would come back
+        # without them (`deliver`).
+        self.cached = False
         self.groups: list = []
         self.serial = 0
         self.device = device
@@ -250,6 +258,7 @@ class Requests:
         name: str | None = None,
         batched: bool = False,
         vectorized: bool = False,
+        whole: bool = False,
     ) -> None:
         """Take a block the engine should run for every request from now on.
 
@@ -263,6 +272,8 @@ class Requests:
             self.state[registration_id] = {}
         if vectorized:
             self.vectorized[registration_id] = False
+        if whole:
+            self.whole.add(registration_id)
 
     def unregister(self, registration_id: str) -> None:
         """Stop running a block and forget anything it has not handed back."""
@@ -272,6 +283,7 @@ class Requests:
         self.close([group for group in self.groups if group.registration == registration_id], serve=False)
         self.state.pop(registration_id, None)
         self.vectorized.pop(registration_id, None)
+        self.whole.discard(registration_id)
         self.vectorized_known.discard(registration_id)
         for request in self.requests.values():
             if registration_id in request.groups:
@@ -361,6 +373,19 @@ class Requests:
                 for ordinal, mediator in enumerate(request.workers()):
                     self.enrol(mediator, data.req_id, ordinal)
 
+    def needs_whole(self, request: Request) -> bool:
+        """Whether a block ``request`` runs has to see its prompt in one step.
+
+        Every block does except a vectorized edit that shares the cache, which
+        runs on pieces (see ``..vectorized``): a trace, an edit run once per
+        request, a batched edit, and an edit that gets whole prompts.
+        """
+        return (
+            request.mediator is not None
+            or bool(request.copies)
+            or any(group not in self.vectorized or group in self.whole for group in request.groups)
+        )
+
     def refuse_chunked(self, batch: "InputBatch") -> None:
         """Give a request whose prompt this step only partly prefills its error, not a worker.
 
@@ -372,7 +397,7 @@ class Requests:
         """
         for row, request_id in enumerate(batch.req_ids):
             request = self.requests.get(request_id)
-            if request is None or request.mediator is None:
+            if request is None or not self.needs_whole(request):
                 continue
             scheduled = int(batch.num_scheduled_tokens[row])
             prompt = int(batch.prefill_len_np[row])
@@ -382,9 +407,13 @@ class Requests:
                 RuntimeError(
                     f"This request's {prompt}-token prompt was split "
                     f"across steps by chunked prefill ({scheduled} tokens this step), "
-                    "so no block could see it whole. nnsight engines disable chunked "
-                    "prefill by default; drop enable_chunked_prefill=True, or raise "
-                    "max_num_batched_tokens past the prompt length."
+                    "and a block it runs needs it whole: a trace, an edit run once per "
+                    "request, or an edit that needs whole prompts. nnsight's scheduler "
+                    "keeps such a request waiting until its prompt fits one step, which "
+                    "a prompt longer than max_num_batched_tokens never does, and which a "
+                    "request submitted without nnsight's mark, or resumed after "
+                    "preemption, is not given. Raise max_num_batched_tokens past the "
+                    "prompt length, or drop enable_chunked_prefill=True."
                 )
             )
             request.mediator = None
@@ -472,7 +501,7 @@ class Requests:
                 offset += tokens
             requests = [request for request, _, _, _ in members]
             batch = BatchContext(requests, spans, self.state[registration_id], self.device)
-            batch.pieces = self.pieces
+            batch.pieces = self.pieces and registration_id not in self.whole
             batch.final = [request.id not in self.partial for request in requests]
             kind = GroupMediator if steps is None else functools.partial(VectorMediator, steps=steps)
             mediator = kind(
@@ -667,6 +696,17 @@ class Requests:
                 shelf = request.shelf.get(group.registration)
                 if shelf is None:
                     continue
+                if self.cached and group.registration not in self.whole and has_rows(part):
+                    # The pieces of a split prompt all run and are joined below;
+                    # a cached prefix never runs, so its rows would be missing.
+                    shelf["error"] = shelf["error"] or capture_exception(
+                        NeedsWholePrompt(
+                            f"`{name}` holds a value for every token of a request, on an engine with prefix "
+                            "caching: the tokens of a cached prefix never run, so their rows would be missing. "
+                            "This edit needs whole prompts: install it with model.edit(vectorized=True, cache=False)."
+                        )
+                    )
+                    continue
                 if name in shelf["partial"]:
                     part = joined(shelf["partial"].pop(name), part)
                 if not final:
@@ -851,6 +891,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         self.nnsight_requests.pieces = (
             self.vllm_config.scheduler_config.enable_chunked_prefill or self.vllm_config.cache_config.enable_prefix_caching
         )
+        self.nnsight_requests.cached = self.vllm_config.cache_config.enable_prefix_caching
         self._pipeline_scheduled: list = []
         self._pipeline_sent: dict = {}
         self._pipeline_wait_bwd: bool = False
@@ -1429,7 +1470,13 @@ class NNsightGPUModelRunner(GPUModelRunner):
     # ------------------------------------------------------------------
 
     def nnsight_register(
-        self, registration_id: str, payload: bytes, name: str | None = None, batched: bool = False, vectorized: bool = False
+        self,
+        registration_id: str,
+        payload: bytes,
+        name: str | None = None,
+        batched: bool = False,
+        vectorized: bool = False,
+        whole: bool = False,
     ) -> None:
         """Keep a block and run it for every request from now on.
 
@@ -1440,7 +1487,7 @@ class NNsightGPUModelRunner(GPUModelRunner):
         ``batched`` runs it once per step over its requests (see ``..batched``).
         """
         self.nnsight_requests.register(
-            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched, vectorized=vectorized
+            registration_id, payload, self.nnsight_persistent_objects, name=name, batched=batched, vectorized=vectorized, whole=whole
         )
 
     def nnsight_attach(self, name: str, payload: bytes, rows: str | None) -> None:
@@ -1477,6 +1524,10 @@ class NNsightGPUModelRunner(GPUModelRunner):
             attached_tok.add(module)
         if rows is not None and coalescer is not None:
             coalescer.register(module, rows)
+
+    def nnsight_whole(self, registration_id: str) -> None:
+        """Give an installed edit whole prompts from now on (`Registration.check`)."""
+        self.nnsight_requests.whole.add(registration_id)
 
     def nnsight_clear_registered(self, registration_id: str) -> None:
         """Stop running a block and drop what it has not handed back."""

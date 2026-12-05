@@ -78,11 +78,22 @@ def _refused(what: str) -> NotVectorizable:
     return NotVectorizable(f"{what}; a vectorized edit does not accept it. Run this edit without vectorized=True, once per request.")
 
 
+class NeedsWholePrompt(NotVectorizable):
+    """The block is in the fixed form, and needs a request's whole prompt in one step.
+
+    Raised only on an engine that may run a prompt in pieces, for an edit not
+    yet marked to get whole prompts. The install check answers it by marking
+    the edit (`Registration.check`), after which its requests skip the prefix
+    cache and are not split (see ``..scheduler``).
+    """
+
+
 def _pieces(what: str) -> NotVectorizable:
-    """A refusal that holds only on an engine that may run a prompt in pieces."""
-    return _refused(
+    """A refusal that holds only for an edit whose prompts may run in pieces."""
+    return NeedsWholePrompt(
         f"{what}, on an engine with chunked prefill or prefix caching: a prompt may pass a layer in pieces, "
-        "and a vectorized edit there has each token alone and the last prompt token"
+        "and a vectorized edit there has each token alone and the last prompt token. "
+        "This edit needs whole prompts: install it with model.edit(vectorized=True, cache=False)."
     )
 
 
@@ -663,6 +674,15 @@ class Rows:
 
     def __init__(self, pieces: list) -> None:
         self.pieces = pieces
+
+
+def has_rows(value: Any) -> bool:
+    """Whether a request's part of a saved value holds its rows of a per-token value."""
+    if isinstance(value, (list, tuple)):
+        return any(has_rows(item) for item in value)
+    if isinstance(value, dict):
+        return any(has_rows(item) for item in value.values())
+    return isinstance(value, Rows)
 
 
 def joined(earlier: Any, later: Any) -> Any:
