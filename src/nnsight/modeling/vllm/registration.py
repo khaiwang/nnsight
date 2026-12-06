@@ -277,6 +277,9 @@ class Registration:
         self.checked = False
         self.produces_saves = True
         self._uses_iter = True
+        # Why an edit asked for with ``vectorized=True`` runs once per request
+        # instead: what the install check raised (`fall_back`).
+        self.refused: Exception | None = None
 
     def install(self, payload: bytes) -> None:
         """Put the block on the engine. The seam a serve client replaces."""
@@ -285,6 +288,19 @@ class Registration:
     async def ainstall(self, payload: bytes) -> None:
         """`install`, awaited."""
         await arpc(self.model, "nnsight_register", self.id, payload, self.name, self.batched, self.vectorized, not self.cache)
+
+    def _fall_back(self, error: Exception, cache: bool, batched: bool) -> None:
+        """Turn this into the same edit installed without ``vectorized=True``; the caller installs it again.
+
+        The install check took the block off the engine and raised ``error``.
+        A block outside the fixed form is still an ordinary edit, which runs
+        once per request and accepts any Python, so it is installed that way
+        and ``error`` is kept on ``refused`` for whoever asks why.
+        """
+        self.refused = error
+        self.vectorized, self.batched, self.cache = False, batched, cache
+        self.cleared = False
+        self.model._installed_edits.append(self)
 
     def _needs_whole(self, outputs: list) -> bool:
         """Whether the check run met something that needs the whole prompt (`vectorized.NeedsWholePrompt`).
@@ -554,11 +570,15 @@ class RegisteringTracer(VLLMTracer):
     def __exit__(self, *exception: Any) -> bool:
         handled = super().__exit__(*exception)
         if self._payload is not None:
-            self.registration.install(self._payload)
-            self._payload = None
+            payload, self._payload = self._payload, None
+            self.registration.install(payload)
             self._model._installed_edits.append(self.registration)
             if self._vectorized:
-                self.registration.check()
+                try:
+                    self.registration.check()
+                except Exception as error:
+                    self.registration._fall_back(error, self._cache, self._batched)
+                    self.registration.install(payload)
         return handled
 
     async def __aexit__(self, *exception: Any) -> bool:
@@ -570,11 +590,15 @@ class RegisteringTracer(VLLMTracer):
         """
         handled = super().__exit__(*exception)
         if self._payload is not None:
-            await self.registration.ainstall(self._payload)
-            self._payload = None
+            payload, self._payload = self._payload, None
+            await self.registration.ainstall(payload)
             self._model._installed_edits.append(self.registration)
             if self._vectorized:
-                await self.registration.acheck()
+                try:
+                    await self.registration.acheck()
+                except Exception as error:
+                    self.registration._fall_back(error, self._cache, self._batched)
+                    await self.registration.ainstall(payload)
         return handled
 
     def execute(self, code: CodeType) -> None:

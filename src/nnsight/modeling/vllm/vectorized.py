@@ -44,6 +44,7 @@ any run will, and each value in it is computed from its own request's values
 alone. ``Registration.check`` uses the first: when the edit is installed it
 runs the block on the engine for three short prompts of different lengths, and
 a block outside the form is refused there, before any request of the user's.
+The edit is then installed without ``vectorized=True`` (``Registration._fall_back``).
 
 A value leaves the block at three places, each of which turns it back into
 tensors or per-request parts: what the block parks on (`VectorMediator._lower`),

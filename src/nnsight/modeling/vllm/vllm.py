@@ -794,8 +794,10 @@ class VLLM(Remotable):
                 reads and writes as an ordinary edit does; a choice per request
                 is written ``torch.where(condition, a, b)``, and it keeps no
                 Python state from one step to the next. A block outside the
-                form is refused when it first runs; without this option it
-                runs once per request and takes any Python. Without
+                form is found when the edit is installed and is installed as
+                an ordinary edit instead, which runs once per request and takes
+                any Python; the edit's ``vectorized`` is then False and its
+                ``refused`` holds the reason. Without
                 ``tracer.all()`` it runs a request's first step only. See
                 [`nnsight.modeling.vllm.vectorized`][nnsight.modeling.vllm.vectorized].
 
