@@ -1,6 +1,7 @@
 from ... import NNS_VLLM_VERSION
 
 import atexit
+import json
 import uuid
 import vllm
 
@@ -502,6 +503,36 @@ class VLLM(RemoteableMixin):
         persistent_objects = super()._remoteable_persistent_objects()
         persistent_objects["Tokenizer"] = self.tokenizer
         return persistent_objects
+
+    # ------------------------------------------------------------------
+    # Remoteable hooks — let NDIF / other servers identify and
+    # reconstruct a VLLM by string model_key. ``_remoteable_model_key``
+    # MUST be defined directly on this class (not inherited) so that
+    # ``RemoteableMixin.to_model_key`` resolves the import path to
+    # ``nnsight.modeling.vllm.vllm.VLLM`` rather than the parent's
+    # module — that prefix is what NDIF's controller uses to dispatch
+    # to its vLLM-aware code paths.
+
+    def _remoteable_model_key(self) -> str:
+        # ``args[0]`` is the repo_id passed at construction; ``MetaMixin``
+        # captures it for deferred dispatch.
+        repo_id = self.args[0] if self.args else None
+        if not isinstance(repo_id, str):
+            raise NotImplementedError(
+                "VLLM._remoteable_model_key requires the model to have "
+                "been constructed from a string repo_id."
+            )
+        revision = self.kwargs.get("revision")
+        return json.dumps({"repo_id": repo_id, "revision": revision})
+
+    @classmethod
+    def _remoteable_from_model_key(cls, model_key: str, **kwargs):
+        parsed = json.loads(model_key)
+        repo_id = parsed.pop("repo_id")
+        revision = parsed.pop("revision", None)
+        if revision is not None:
+            kwargs.setdefault("revision", revision)
+        return cls(repo_id, **kwargs)
 
     def __getstate__(self):
 
