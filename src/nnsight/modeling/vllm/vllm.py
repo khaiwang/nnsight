@@ -130,6 +130,7 @@ class VLLM(RemoteableMixin):
 
     def _load_meta(self, repo_id: str, **kwargs) -> "Module":
 
+
         # no parallelism during initialization
         kwargs["tensor_parallel_size"] = 1
         kwargs["pipeline_parallel_size"] = 1
