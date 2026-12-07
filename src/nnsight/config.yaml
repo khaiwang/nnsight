@@ -1,7 +1,7 @@
 API:
-  APIKEY: null
-  HOST: https://api.ndif.us
+  APIKEY: api key
   COMPRESS: true
+  HOST: http://localhost:5002
 APP:
   CACHE_DIR: ~/.cache/nnsight/
   CROSS_INVOKER: true
