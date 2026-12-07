@@ -11,3 +11,4 @@ __pycache__/
 nnsight.log
 src/nnsight/_c/**.so
 src/nnsight/_version.py
+docs/blog/vllm-integration/abstract/

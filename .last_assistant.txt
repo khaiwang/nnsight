@@ -1,0 +1,29 @@
+Here's what that code does. Your pasted snippet is a more compact (likely earlier-branch) version of the filter that now lives at `src/nnsight/modeling/vllm/vllm.py:376-381`. Both forms do the same thing:
+
+```python
+source_mediators = (
+    mediators if mediators is not None else self.model.interleaver.mediators
+)
+input_mediators = [
+    m for m in source_mediators
+    if m.batch_group is not None
+]
+```
+
+**What it is:** the step that decides *which* mediators actually get serialized and shipped to the vLLM workers.
+
+**Line by line:**
+
+1. **`source_mediators = mediators if mediators is not None else self.model.interleaver.mediators`**
+   Picks the mediator list to work from. If an explicit `mediators` list was passed in, use it; otherwise fall back to the full set the interleaver collected during the trace. (The current source dropped this parameterization and just always reads `self.interleaver.mediators` — see line 378.)
+
+   A **Mediator** is the per-invoke worker object — one is created for each `tracer.invoke(...)` block. It holds that invoke's captured intervention code (`mediator.intervention`, with its `.__source__` / `.info.source`) and the protocol state used to interleave with the model's forward pass.
+
+2. **`if m.batch_group is not None`**
+   This is the real filter. `batch_group` is the set of batch indices a mediator is bound to. A mediator gets a `batch_group` only when its invoke actually has input rows in the batch. So this keeps the **real invokes** and drops **empty invokes** — `tracer.invoke()` blocks with no prompt, which exist purely to run parent-scope Python and have no rows to attach to vLLM sampling params.
+
+**Why it matters here:** in the vLLM path, each surviving mediator is serialized into the matching prompt's `NNsightSamplingParams.extra_args` (lines 396-404), so the worker can deserialize and replay the intervention against that request. Empty invokes have no prompt/param slot to attach to, so they must be excluded — otherwise the param-index alignment in that loop would be off by one for every empty invoke.
+
+So in one sentence: **it selects the mediators that correspond to actual batched prompts (skipping empty invokes) so each one can be serialized onto its request's sampling params.**
+
+One note on the snippet vs. reality: the `mediators if mediators is not None else ...` indirection and `self.model.interleaver` path don't match current `main`/`vllm-blog` (now it's a plain loop over `self.interleaver.mediators`). If you're reading this snippet from a doc or an older diff, it's stale — the behavior is identical but the current code is at `vllm.py:376`.

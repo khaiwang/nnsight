@@ -54,6 +54,16 @@ The internal architecture is organized into layered subsystems:
 - `docs/developing/agent-evals.md` — running agent-driven evaluations against the docs and code.
 - `docs/developing/contributing.md` — branch policy, commit style, and PR checklist.
 
+### Known bugs / diagnosed gaps
+
+- `docs/developing/barrier-vllm-not-shared.md` — `tracer.barrier()` broken on the vLLM path:
+  the Barrier object is serialized per invoke, so participants never aggregate.
+- `docs/developing/vllm-construct-gaps.md` — five diagnosed vLLM-path construct gaps with
+  standalone repros and fix proposals: unbounded `tracer.iter[:]` loses all saves (undisclosed;
+  the missing-stop-bound + Cancelation-before-push chain), barrier's silent sync flavor, session
+  un-saved cross-trace flow, `model.edit()` mediator serialization (the crash is protective),
+  and `model.scan()` dying in SamplingParams construction.
+
 ## Related
 
 - `NNsight.md` (repo root) — long-form design document. Most internals docs in this folder summarize and update sections of `NNsight.md` for the `refactor/transform` branch.

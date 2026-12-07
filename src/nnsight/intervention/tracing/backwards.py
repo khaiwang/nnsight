@@ -15,6 +15,12 @@ def wrap_grad(interleaver: Interleaver):
         A function that can be used to intercept gradients
     """
 
+    # The real descriptor, for tensors this mechanism cannot serve: a tensor
+    # with requires_grad=False cannot take a backward hook, and library code
+    # (e.g. FSDP2's post_backward) reads `.grad` on frozen params while the
+    # patch is active.
+    original = torch.Tensor.grad
+
     def wrap(tensor: torch.Tensor):
 
         # Only wrap the tensor once
@@ -49,6 +55,9 @@ def wrap_grad(interleaver: Interleaver):
 
     def getter(tensor: torch.Tensor):
 
+        if not tensor.requires_grad:
+            return original.__get__(tensor, torch.Tensor)
+
         wrap(tensor)
 
         requester = id(tensor)
@@ -56,6 +65,9 @@ def wrap_grad(interleaver: Interleaver):
         return interleaver.current.request(f"{requester}.grad")
 
     def setter(tensor: torch.Tensor, value: torch.Tensor):
+
+        if not tensor.requires_grad:
+            return original.__set__(tensor, value)
 
         wrap(tensor)
 

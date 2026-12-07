@@ -1,0 +1,79 @@
+Read the whole file (1363 lines). Here's the complete, current Step 2.
+
+---
+
+# Step 2 (re-walk): `modeling/hf_serve/vanilla_server.py`
+
+**Role.** The NDIF default backend. Wraps any `LanguageModel` externally to do *true* continuous batching — requests enter/leave the batch dynamically, mixed prefill+decode per step — using **vanilla HF attention** (no paged kernels) over a **single server-owned `DynamicCache`**. Users still write `model.trace(...)`; the server is invisible to them. 1363 lines, eight concerns.
+
+> ⚠️ **Doc drift to know before reading:** the module docstring (lines 23, 29-40) and `_probe_cache_compatibility` (lines 247-248, 287-288) still describe the **old slot-index / `max_batch_size` / `_merge_caches`/`_split_cache`** model. That code is gone — the file now uses dense rows + a persistent cache. The prose wasn't updated in the refactor. Trust the code below, not those comments.
+
+## A. Data classes (63-141)
+
+- **`VanillaRequest`** (70) — what gets submitted. Carries `token_ids`, a **full `GenerationConfig`** (not a one-key `gen_kwargs` — this is what makes `trace(..., temperature=0.7, do_sample=True)` actually stochastic), the `mediator` (worker running user intervention code), `trace_id`, `saved_names`, `expected_count`.
+- **`ActiveRequest`** (93) — in-flight state: `prefilled_len`, `generated_ids`, `cache_mask` (which of its cache row's positions are real K/V vs pad), `eos_token_ids` as a **set** (Llama-3/Qwen expose multi-EOS lists; collapsing to `[0]` overran end-of-turn). Properties: `is_decoding`, `remaining_prompt`, `num_generated`, `real_seq_len` (= prefilled + generated). **Its cache row is *not* stored here** — it's the request's position in `self._active`.
+- **`ScheduledItem`** (136) — one row in a step's batch: `request`, `num_tokens`, `is_prefill`, `token_ids`.
+
+## B. Construction & lifecycle (163-411)
+
+`__init__` (163): `token_budget=512` (tokens/step), `max_batch_size=64` (concurrency cap), `mediator_timeout`, optional `worker_context` (NDIF sandbox factory). State: `_request_queue` (thread-safe inbox), `_pending` (admitted-not-yet), `_active` (insertion-ordered in-flight dict — **the dense row order**), `_results` + `_result_signals` (Event/Future per request), and the two cache fields `_persistent_cache=None` / `_cache_req_order=[]` (205-206).
+
+`start()` (215):
+1. **`_probe_cache_compatibility()`** once (`_probed` flag) — a 1-token forward with a fresh `DynamicCache`, then a **round-trip check** that `outputs.past_key_values` came back a `DynamicCache`. Mamba/RWKV accept the kwarg but return their own cache type → caught here with a clear "use generate / vLLM instead" message rather than crashing deep in the forward. **VLMs are rejected *before* the forward** (325) via `_is_vision_language_model` config heuristics (367) — their text decoder *is* DynamicCache-compatible so the probe would pass, but batch construction never propagates `pixel_values`, so image requests would silently degrade to text-only (worse than failing).
+2. Installs `worker_context` on `model.interleaver` **unconditionally** (234) so a stop/start picks up a fresh value, not the prior server's policy.
+3. Spawns the daemon `_generation_loop` thread.
+
+`stop()` (404) sets the stop event and joins; `is_running()` (410).
+
+> 🐞 **Finding:** line 226 uses `getattr(self, "_probed", False)` to branch on attribute presence — the exact pattern `.claude/CLAUDE.md` forbids. `_probed` should be initialized to `False` in `__init__`. Small, but it's a checked-in rule.
+
+## C. Trace → request glue (417-548)
+
+`build_entries(batched_kwargs, mediators=...)` (417) bridges tracer→server. Extracts per-invoke token IDs from the batched `input_ids` (stripping pad via `attention_mask`, 442-448); keeps only **input mediators** (`batch_group is not None`); computes `saved_names` once from `input_mediators[0].intervention.__globals__` ∩ `Globals.saves` (458-464) — the per-frame ownership boundary that isolates concurrent requests; assigns `trace_id` + `expected_count`; emits one `VanillaRequest` per invoke. The HTTP handler passes `tracer.mediators` explicitly because it runs `_run_user_fn` *without* `_init_shared_interleaver` (avoids racing the bg thread).
+
+`_build_generation_config` (495) starts from `GenerationConfig.from_model_config`, overlays only kwargs that are real `GenerationConfig` fields (popping them so HF kwargs survive), **rejects `num_beams>1` / `num_return_sequences>1`** (vanilla can't represent them; silent collapse would diverge from `model.generate()` — the equivalence contract), then runs HF's `validate()`.
+
+## D. Submit / collect (554-579)
+
+`submit` → `threading.Event` (sync callers); `submit_async` → `asyncio.Future` bound to the caller's loop (set later via `call_soon_threadsafe`); both enqueue and return immediately. `get_result(req_id)` pops the saves dict.
+
+## E. Generation loop & scheduler (585-810)
+
+`_generation_loop` (585): drain queue → if idle, block 0.1s on the queue → `_schedule()` → `_step_with_rollback()`. The outer `try/except` (607) is a **"should never fire" safety net**; on escape it scopes cleanup to exactly the `scheduled` batch via `_fail_scheduled` — never clears `_active` indiscriminately (that was the old blast-radius bug, "Problem A of C5").
+
+`_schedule` (747) — **decode-first** priority under `token_budget`:
+1. every decoding active request → 1 token (768);
+2. continuing chunked prefills → up to remaining budget (785);
+3. new `_pending` admissions (`_activate_request`) until budget/`max_batch_size` exhausted, chunking large prompts (795).
+
+## F. The cache — refactored heart (631-982)
+
+`_activate_request` (631): builds the `ActiveRequest`, resolves EOS set + `max_new_tokens` (default 20), sets `cache_mask = [0]*T_cache` ("the cache has T positions, none mine yet"), appends to `_active`, registers the mediator with the helper. The row in the cache is created lazily by the next `_reconcile_cache`.
+
+`_finish_request` (683): pops from `_active`, stashes saves, signals the caller. Async path uses `call_soon_threadsafe` and swallows both `RuntimeError` (closed loop / client disconnect) and `InvalidStateError` (future already done) — a single disconnect must not tank co-batched siblings. Leaves a stale cache row; next reconcile compacts it.
+
+`_reconcile_cache` (926) — **the only place cache rows change**, called at the top of every `_step`. Four cases:
+- **steady state** (`desired == _cache_req_order`, 948) → return; **zero copy** — the entire performance win;
+- **empty** (`_persistent_cache is None`, 943) → record order, build at T=0 next forward;
+- **rebuild on churn** (962-982) → per layer, copy survivors to new dense rows + splice zero rows (width T) for admits; preserves per-layer device for `device_map="auto"`;
+- **drop-to-None** (957-967) → no survivor shares the cache → discard it (bounds T growth) **and reset every active `cache_mask=[]`** ← *the bug we fixed today*; without it a stale length-`T_old` mask overruns the attention slice on sequential traces.
+
+The invariant everything relies on: **`len(cache_mask) == T == cache.get_seq_length()` for every active request, every step.**
+
+## G. `_step` — the forward (992-1257)
+
+1. `_reconcile_cache()`; then `active_reqs = list(self._active.values())`, `B = len(active_reqs)`, `row_of` (dense), `T_total = T_cache + max_input_len`.
+2. Build `input_ids`/`attention_mask (B, T_total)`/`position_ids` at **B dense rows** (1027). Attention mask in two halves: **cache half** `attention_mask[row, :len(cm)] = cache_mask` (1041 — the stale-mask crash site), **input half** marks the fresh tokens `1` and fills `position_ids` from `real_seq_len` (1056-1073).
+3. **Forward.** If any scheduled request has a mediator (1076): set `batch_req_ids` in row order, `num_tokens_map = {rid: 1}` (vanilla's `[B, L, H]` layout narrows on dim 0, so per-row `[row,1]` is right regardless of token count — *unlike* vLLM/HF-paged), `needs_batching = B>1`, and the **narrowing contract** `last_batch_group = [B-1, 1]` so `total_batch_size == B == acts.shape[0]` and each mediator's `[row,1]` slice engages (1101) — *this is why the batch must be dense, not `max_batch_size`-padded*. Run inside `with model.interleaver:` under `defer_exceptions=True` (1111) so per-mediator errors land in `_deferred_exception` instead of escaping. Else (no interventions) a plain `torch.no_grad()` forward (1132). Both pass `past_key_values=self._persistent_cache, use_cache=True` and write it back (1136).
+4. **Extend `cache_mask` for all active rows** (1146): scheduled rows get `[0]*(pad) + [1]*n_tok`, non-scheduled rows get `max_input_len` zeros — preserving the invariant.
+5. **Deferred-exception sweep** (1163): `capture_deferred` per scheduled mediator → `failed_req_ids`, cleared so a reused mediator won't re-trigger.
+6. **Sample** (1186): gather scheduled rows from `[B, vocab]` into scheduled order, `_sample_next_tokens`, append tokens, mark finished on `max_new_tokens`/EOS.
+7. **Finalize** failed (1217) then finished (1231) requests — **per-request** save collection (collating would alias same-named vars like every trace's `logits`), each via `collect_saves`/`cleanup_finished`/`_finish_request`.
+
+## H. Sampling (1263-1363)
+
+`_sample_next_tokens` groups scheduled rows by `id(GenerationConfig)` (usually one), rebuilds each request's padded `prompt+generated` history (for `RepetitionPenalty`/`NoRepeatNGram` processors), runs HF's own `_get_logits_processor` → `multinomial` if `do_sample` else `argmax`. `cfg is None` falls back to argmax (test plumbing that bypasses `build_entries`). This is what keeps vanilla's sampling byte-equivalent to `model.generate()`.
+
+---
+
+That's the full current file. Three doc/rule drifts surfaced (module docstring, probe docstring+error, `_probed` getattr) — all cosmetic/lint, none affect behavior; want me to fix those, or leave them and move to **Step 3: `request_helper.py`**?
