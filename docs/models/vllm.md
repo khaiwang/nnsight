@@ -75,7 +75,36 @@ VLLM(
 | `distributed_executor_backend` | `None` / `"mp"` (multiprocessing, default) or `"ray"` (Ray distributed executor; required for multi-node TP). When you pass `"ray"`, NNsight automatically swaps in `NNsightRayExecutor` to work around a vLLM/Ray actor crash. See `vllm.py:179` and `executors/ray_workaround.py`. |
 | `enforce_eager` | Always set to `True` internally (`vllm.py:202`). CUDA graphs are incompatible with PyTorch hooks. |
 | `worker_cls` | Always set internally to `nnsight.modeling.vllm.workers.GPUWorker.NNsightGPUWorker`. |
+| `model_impl` | Which model implementation vLLM runs. Defaults to `"transformers"` (vLLM's transformers modeling backend), with automatic fallback to `"auto"` when the model class can't run on it — see below. Pass `"auto"` or `"vllm"` explicitly to pin vLLM's native implementations. |
 | `**vllm_kwargs` | Anything else valid for `vllm.LLM` / `AsyncEngineArgs` is forwarded. |
+
+### Model implementation: the transformers backend is the default
+
+By default NNsight loads models with `model_impl="transformers"`, vLLM's transformers
+modeling backend: vLLM runs the actual HuggingFace model class (with linears swapped for
+its tensor-parallel layers and attention swapped for its paged attention). The payoff is
+that the Envoy tree carries **HuggingFace module names** — the same paths as
+`LanguageModel` — so intervention code ports between the two backends verbatim:
+
+```python
+model.model.layers[i].self_attn.q_proj.output    # same path on LanguageModel and VLLM
+```
+
+Activation values match the HF implementation at the module boundary (layer outputs,
+projections, norms); attention interiors are still vLLM's paged attention. The presented
+tensor shape stays the flat vLLM convention `[tokens, hidden]` regardless of `model_impl`
+— the transformers backend internally runs on `[1, total_tokens, hidden]`, and
+`VLLMBatcher` normalizes it (`batching.py`), so shape-sensitive code behaves identically
+on both implementations.
+
+Not every model class can run on the transformers backend. When the defaulted impl fails
+to load — legacy `Conv1D` architectures like GPT-2 die in weight loading; vLLM 0.19
+rejects MoE classes at config validation — NNsight emits a `UserWarning` and rebuilds
+both the envoy tree and the engine with `model_impl="auto"` (native implementations
+first). An explicitly passed `model_impl` is never overridden: pass `"auto"` or `"vllm"`
+to pin native, `"transformers"` to make a load failure raise instead of falling back.
+Note the fallback changes the module tree: native implementations use fused names
+(`qkv_proj`, `gate_up_proj`) instead of the HF ones.
 
 ### Dispatch behavior
 
@@ -292,17 +321,27 @@ See `vllm/README.md:629` for the full Ray section, and `vllm/examples/multi_node
 
 ### Module structure
 
-The Envoy tree mirrors vLLM's internal model layout. For Llama-style models you'll typically write:
+On the default transformers backend the Envoy tree carries HuggingFace module names —
+the same paths `LanguageModel` exposes. For Llama-style models:
 
 ```python
-model.model.layers[i].self_attn.qkv_proj.output       # ColumnParallelLinear
+model.model.layers[i].self_attn.q_proj.output         # ColumnParallelLinear (HF name)
 model.model.layers[i].self_attn.o_proj.output         # RowParallelLinear
-model.model.layers[i].mlp.gate_up_proj.output         # ColumnParallelLinear
+model.model.layers[i].mlp.gate_proj.output            # ColumnParallelLinear
 model.model.layers[i].mlp.down_proj.output            # RowParallelLinear
 model.model.norm.output
 ```
 
-For GPT-2-style models in vLLM:
+When a model falls back to (or is pinned on) a native vLLM implementation, the tree
+mirrors vLLM's layout instead, with fused projections:
+
+```python
+model.model.layers[i].self_attn.qkv_proj.output       # fused q/k/v (native impl)
+model.model.layers[i].mlp.gate_up_proj.output         # fused gate/up (native impl)
+```
+
+GPT-2 always takes the native path (its `Conv1D` layers can't run on the transformers
+backend):
 
 ```python
 model.transformer.h[i].attn.output

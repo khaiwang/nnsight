@@ -358,6 +358,24 @@ class NNsightGPUModelRunner(GPUModelRunner):
 
         self.nnsight_model.interleaver.batcher = VLLMBatcher()
 
+        # vLLM's transformers modeling backend runs the HF module tree on
+        # [1, total_tokens, ...] tensors where native implementations use
+        # flat [total_tokens, ...]. Detect the layout from the loaded
+        # model class so the batcher can normalize what user code sees
+        # (this also catches model_impl="auto" resolving to the
+        # transformers backend). Older vLLM versions have no transformers
+        # package — those can only have loaded a native (flat) model.
+        try:
+            from vllm.model_executor.models.transformers.base import (
+                Base as TransformersBackendBase,
+            )
+
+            self.nnsight_model.interleaver.batcher.token_dim_batched = isinstance(
+                self.model, TransformersBackendBase
+            )
+        except ImportError:
+            pass
+
         self.nnsight_model.interleaver.defer_exceptions = True
 
         # Mount ``Object.save`` in the worker subprocess. The driver
@@ -415,7 +433,19 @@ class NNsightGPUModelRunner(GPUModelRunner):
 
         with interleaver:
 
-            return_value = super().execute_model(scheduler_output, intermediate_tensors)
+            # Token-level phase: batch groups are [start_token, num_tokens]
+            # and (on the transformers backend) activations carry the
+            # [1, total_tokens, ...] layout the batcher must flatten.
+            interleaver.batcher.flatten_active = interleaver.batcher.token_dim_batched
+
+            try:
+                return_value = super().execute_model(
+                    scheduler_output, intermediate_tensors
+                )
+            finally:
+                # unflatten() switches batch groups to per-request rows;
+                # logits/samples are per-request in both layouts.
+                interleaver.batcher.flatten_active = False
 
             self.nnsight_request_helper.unflatten(self.nnsight_model)
 

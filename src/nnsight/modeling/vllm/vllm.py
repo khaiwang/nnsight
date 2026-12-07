@@ -76,6 +76,21 @@ class VLLM(RemoteableMixin):
         self.vllm_entrypoint: LLM = None
         self.tokenizer: "AnyTokenizer" = None
 
+        # model_impl resolution state. None until the first _load_meta/_load
+        # call inspects the user kwargs; _model_impl_pinned records whether
+        # the user chose an impl explicitly (no fallback then).
+        self._model_impl_pinned: Union[bool, None] = None
+        self._model_impl_resolved: Union[str, None] = None
+
+        self._ensure_distributed()
+
+        atexit.register(VLLM._cleanup_distributed)
+
+        super().__init__(*args, **kwargs)
+
+    @staticmethod
+    def _ensure_distributed():
+
         if not torch.distributed.is_initialized():
 
             import socket
@@ -106,9 +121,20 @@ class VLLM(RemoteableMixin):
                     tensor_model_parallel_size=1, pipeline_model_parallel_size=1
                 )
 
-        atexit.register(VLLM._cleanup_distributed)
+    def _resolve_model_impl(self, kwargs: Dict[str, Any]) -> None:
+        """Stamp ``kwargs["model_impl"]`` with the resolved implementation.
 
-        super().__init__(*args, **kwargs)
+        The default is vLLM's transformers modeling backend, which runs
+        the HuggingFace module tree so intervention code and module paths
+        match ``LanguageModel``. On the first call, a user-supplied
+        ``model_impl`` pins the choice; otherwise load failures may fall
+        back to ``"auto"`` (native implementations) via ``_load``.
+        """
+        if self._model_impl_pinned is None:
+            self._model_impl_pinned = "model_impl" in kwargs
+            self._model_impl_resolved = kwargs.get("model_impl", "transformers")
+
+        kwargs["model_impl"] = self._model_impl_resolved
 
     @eproperty(description="Logits", iterate=True)
     def logits(self):
@@ -145,6 +171,8 @@ class VLLM(RemoteableMixin):
 
     def _load_meta(self, repo_id: str, **kwargs) -> "Module":
 
+        self._resolve_model_impl(kwargs)
+
         # no parallelism during initialization
         kwargs["tensor_parallel_size"] = 1
         kwargs["pipeline_parallel_size"] = 1
@@ -156,7 +184,25 @@ class VLLM(RemoteableMixin):
         )
 
         # creating the vllm engine configuration
-        vllm_config = engine_args.create_engine_config()
+        try:
+            vllm_config = engine_args.create_engine_config()
+        except Exception as error:
+            # The transformers backend validates model-class compatibility
+            # here (e.g. vLLM 0.19 rejects MoE classes). When the impl was
+            # defaulted rather than user-pinned, fall back to vLLM's own
+            # "auto" resolution (native implementations first).
+            if self._model_impl_pinned or self._model_impl_resolved != "transformers":
+                raise
+            import warnings
+
+            warnings.warn(
+                f"vLLM's transformers modeling backend cannot run {repo_id!r} "
+                f"({error}); falling back to model_impl='auto'."
+            )
+            self._model_impl_resolved = "auto"
+            kwargs["model_impl"] = "auto"
+            engine_args = EngineArgs(model=repo_id, **kwargs)
+            vllm_config = engine_args.create_engine_config()
 
         vllm_config.load_config.device = "meta"
 
@@ -181,6 +227,41 @@ class VLLM(RemoteableMixin):
 
         destroy_model_parallel()
         destroy_distributed_environment()
+
+        # _load_meta resolved the model_impl on its own kwargs copy —
+        # stamp this frame's kwargs so the engine loads the same impl the
+        # meta (envoy) tree was built from.
+        self._resolve_model_impl(kwargs)
+
+        try:
+            self._build_engine(repo_id, kwargs)
+        except Exception as error:
+            # Some model classes pass config validation but fail at engine
+            # startup on the transformers backend (e.g. GPT-2's Conv1D
+            # layers die in weight loading). When the impl was defaulted,
+            # rebuild both the meta tree and the engine on "auto" so the
+            # two stay consistent.
+            if self._model_impl_pinned or self._model_impl_resolved != "transformers":
+                raise
+            import warnings
+
+            warnings.warn(
+                f"vLLM engine failed to start {repo_id!r} on the transformers "
+                f"modeling backend ({error}); falling back to model_impl='auto'."
+            )
+            self._model_impl_resolved = "auto"
+
+            self._ensure_distributed()
+            meta_model = self._load_meta(repo_id, **kwargs)
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+            self._resolve_model_impl(kwargs)
+            self._build_engine(repo_id, kwargs)
+
+        return meta_model
+
+    def _build_engine(self, repo_id: str, kwargs: Dict[str, Any]) -> None:
 
         # Swap Ray executor for both sync and async paths.
         _uses_ray = kwargs.get("distributed_executor_backend") == "ray"
@@ -221,8 +302,6 @@ class VLLM(RemoteableMixin):
             llm.llm_engine.__class__ = NNsightLLMEngine
 
             self.vllm_entrypoint = llm
-
-        return meta_model
 
     def _prepare_input(
         self, *args, lora_request=None, **kwargs

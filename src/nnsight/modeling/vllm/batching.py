@@ -1,6 +1,7 @@
+from functools import partial
 from typing import Any, Union
 import torch
-from ...intervention.batching import Batcher, apply
+from ...intervention.batching import Batcher, apply, applyn
 from ...intervention.envoy import Envoy
 from ...intervention.hooks import add_ordered_hook
 from vllm.model_executor.layers.linear import (
@@ -20,6 +21,20 @@ class VLLMBatcher(Batcher):
     inputs or outputs of these layers, this batcher transparently
     gathers the sharded tensors so the user sees the full (unsharded)
     values, then splits them back before returning control to vLLM.
+
+    It also normalizes the token layout. Native vLLM model
+    implementations run the forward pass on flat ``[total_tokens, ...]``
+    tensors, and that flat shape is the convention intervention code
+    sees. vLLM's transformers modeling backend (``model_impl=
+    "transformers"``) instead runs the HuggingFace module tree on
+    ``[1, total_tokens, ...]`` tensors. ``token_dim_batched`` records
+    which layout the loaded model uses (set once in
+    ``NNsightGPUModelRunner.load_model``), and ``flatten_active`` is
+    True only during the forward phase, where that layout applies (the
+    logits/samples phases are per-request rows in both layouts).
+    ``narrow``/``swap`` slice dim 1 behind the size-1 leading dim and
+    present the flat tensor, so user code sees one convention on every
+    ``model_impl``.
     """
 
     def __init__(self, *args, **kwargs):
@@ -29,6 +44,9 @@ class VLLMBatcher(Batcher):
         self.parallel = False
         self.gathered = False
         self.type = None
+
+        self.token_dim_batched = False
+        self.flatten_active = False
 
     def wrap(self, model: Envoy):
 
@@ -155,14 +173,96 @@ class VLLMBatcher(Batcher):
 
             self.gathered = True
 
+    def _is_token_dim_batched(self, tensor: torch.Tensor) -> bool:
+        """True when ``tensor`` is a forward-phase activation in the
+        transformers-backend layout: token dim at dim 1 behind a size-1
+        leading dim. Tensors without the leading dim (positions, index
+        tensors) fall through to the flat dim-0 handling."""
+        return (
+            tensor.dim() >= 2
+            and tensor.shape[0] == 1
+            and tensor.shape[1] == self.total_batch_size
+        )
+
+    def _narrow(self, batch_group, acts: torch.Tensor) -> torch.Tensor:
+        if self.flatten_active and self._is_token_dim_batched(acts):
+            batch_start, batch_size = batch_group
+            return acts.narrow(1, batch_start, batch_size).squeeze(0)
+        return super()._narrow(batch_group, acts)
+
+    def _flatten(self, acts: torch.Tensor) -> torch.Tensor:
+        if self._is_token_dim_batched(acts):
+            return acts.squeeze(0)
+        return acts
+
+    def _unflatten_swap(
+        self, current_value: torch.Tensor, swap_value: torch.Tensor
+    ) -> torch.Tensor:
+        """Restore the leading dim on a user-provided flat replacement so
+        it matches what the model's forward actually carries."""
+        if (
+            self._is_token_dim_batched(current_value)
+            and swap_value.dim() == current_value.dim() - 1
+        ):
+            return swap_value.unsqueeze(0)
+        return swap_value
+
+    def _swap(
+        self,
+        batch_group,
+        current_value: torch.Tensor,
+        swap_value: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.flatten_active and self._is_token_dim_batched(current_value):
+            batch_start, batch_size = batch_group
+            swap_value = self._unflatten_swap(current_value, swap_value)
+
+            needs_concat = (
+                (current_value.requires_grad and current_value.is_leaf)
+                or current_value._base is not None
+                or swap_value._base is current_value
+            )
+            if needs_concat:
+                pre = current_value.narrow(1, 0, batch_start)
+                post = current_value.narrow(
+                    1,
+                    batch_start + batch_size,
+                    current_value.shape[1] - batch_start - batch_size,
+                )
+                return torch.cat([pre, swap_value, post], dim=1)
+
+            current_value[:, batch_start : batch_start + batch_size] = swap_value
+            return current_value
+        return super()._swap(batch_group, current_value, swap_value)
+
     def narrow(self, batch_group: Union[int, None]):
 
         self.check_gathered()
+
+        # The base narrow returns current_value untouched for empty
+        # invokes and single-invoke traces — flatten those too so the
+        # presented convention is uniform.
+        if self.flatten_active and (
+            not self.needs_batching or batch_group is None or batch_group[0] == -1
+        ):
+            return apply(self.current_value, self._flatten, torch.Tensor)
 
         return super().narrow(batch_group)
 
     def swap(self, batch_group: Union[int, None], swap_value: Any):
 
         self.check_gathered()
+
+        # Mirror of the narrow() flatten: a full-batch replacement comes
+        # in flat, so restore the leading dim before handing it back.
+        if self.flatten_active and (
+            not self.needs_batching or batch_group is None or batch_group[0] == -1
+        ):
+            self.current_value = applyn(
+                [self.current_value, swap_value],
+                self._unflatten_swap,
+                torch.Tensor,
+            )
+            return
 
         return super().swap(batch_group, swap_value)
