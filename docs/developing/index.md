@@ -81,6 +81,9 @@ as an edit).
   (`RemoteBackend`, `AsyncRemoteBackend`, `LocalSimulationBackend`), and how a
   model selects one from `remote=`.
 - `docs/developing/adding-a-new-backend.md` — recipe for subclassing `Backend`.
+- `docs/developing/vllm-result-handoff.md`: how saved values leave a vLLM server
+  today, what that costs the engine's step loop, and a design that hands them to a
+  sender thread and returns a handle.
 
 ### Extending
 
